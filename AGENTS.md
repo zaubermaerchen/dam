@@ -2,29 +2,21 @@
 
 ## プロジェクト概要
 
-`dam` は Unix パイプラインの起動ゲートです。v0.4.0 の CLI は `dam CONDITION [--or CONDITION]... [--buffer-size SIZE]`、単独指定の `dam --version` / `dam --describe`、および `-h` / `--help` を受け付けます。v0.4.0 では条件の構文が breaking change になり、release condition はすべて prefix 付きの positional argument で指定します。duration、datetime、signal、file の条件は OR で組み合わせ、1つの argument 内の ` && ` は AND group を表します。help、version、describe は stdin を読まずに stdout へ出力して終了します。
+`dam` は Unix パイプラインの起動ゲートです。標準入力のストリームを、解放条件（duration、datetime、signal、file と、その AND/OR の組み合わせ）が成り立つまで保持し、成り立ったら保持したデータと以後のデータを標準出力へそのまま流します。公開仕様は [dam の仕様](docs/SPEC.md) を正とします。ツール群の[共通インターフェース仕様](https://github.com/zaubermaerchen/docs/blob/main/pipeline-tools/interface-spec.md)の第1部 Core、O1（`--pidfile`、v0.6.0 で追加）、O2（`--events-fd`、`best-effort`）、O3、O4 に従います。
 
-現在の実装では、次の契約を維持してください。
+- 標準出力はストリームのデータ専用です。help、version、describe の出力を除き、診断やライフサイクルの記録を混ぜません。
+- 入力はバイナリを含めてバイト単位で変えずに保持し、解放前に標準出力へ書きません。
+- 解放前のデータは有界バッファに保持し、満杯後は通常のパイプの背圧に任せます。ディスクへの退避や無制限のバッファを導入しません。
+- 一度開いたゲートは閉じません。繰り返すゲート遷移、signal と file 以外の外部解放イベント、設定可能な polling 間隔、最初から開いているモードは対象外です（`docs/SPEC.md` §1.1）。
+- 下流切断（主出力の EPIPE）は 0 で終了し、SIGPIPE で死にません（共通仕様 C5、G3）。`signal.Ignore(SIGPIPE)` は使いません。
+- 起動前検証の誤りは 2 で終了し、標準入力を読まず、標準出力に何も書きません（共通仕様 C3）。
+- 依存は標準ライブラリと lapid だけにします。それ以外の外部モジュール（`golang.org/x/sys` を含む）を追加する場合は、事前にユーザーに確認します。
 
-- `CONDITION` は `duration:DURATION`、`datetime:YYYY-MM-DDTHH:MM[:SS]`、`datetime:YYYY-MM-DDTHH:MM:SS[Z|+HH:MM|-HH:MM]`、`signal:USR1` / `signal:SIGUSR1`、`signal:USR2` / `signal:SIGUSR2`、または `file:PATH` とします。その他の type、signal 名、大文字小文字違い、不正形式はエラーです。
-- `duration:DURATION` は `time.ParseDuration` 互換とし、`0s` は即時成立、負値と不正値はエラーとします。複数の duration を指定でき、正の duration はすべて stdin の最初の非空 read 完了を同じ開始点として監視します。
-- `datetime:YYYY-MM-DDTHH:MM[:SS]` はローカル時刻として起動時から監視します。秒は省略可能で、無効な日時と存在しない DST 時刻はエラーとします。明示的な timezone は秒付きの strict RFC 3339 (`Z` または `+HH:MM` / `-HH:MM`) のみ受理し、小数秒、小文字の `z`、名前付き timezone、不正な offset はエラーとします。複数の datetime を指定できます。datetime は絶対的な壁時計時刻であり、system suspend 中に設定時刻を過ぎた場合、復帰後速やかに成立します。待機中の壁時計再確認間隔は内部実装詳細であり、その他の不連続な時計変更のタイミングは公開契約にしません。
-- duration は parse 後の値、datetime は解決後の instant が同じ条件なら equivalent として1つの latch/event を共有します。異なる値は独立した条件です。signal alias は正規化しますが、file path は正規化・実体同一性による重複排除を行いません。
-- 条件引数の順序は自由で、`--or CONDITION` と `--or=CONDITION` の両方を受理します。`--or` は直前の condition と次の condition の間に必要で、先頭・末尾・連続・空値はエラーです。`--buffer-size SIZE` と `--buffer-size=SIZE` は条件や `--or` の前後に置け、SIZE は正の decimal byte count または `K/k`、`M/m`、`G/g` の binary suffix 付きで、複数指定時は最後の値を使います。
-- 1つの argument 内で exact な ` && ` で連結した条件は AND group です。シェルに `&&` を解釈させないよう group 全体を quote します。group member は成立時に latch するため、成立順序に依存せず、file が成立後に削除されても gate は閉じません。
-- `--version` は単独指定時に `dam <version>\n` を stdout へ出力して終了し、開発時の既定値は `dev` とします。リリースビルドでは `main.version` をリンク時に差し替えます。余分な引数付きの `--version` はエラーです。
-- `--describe` は単独指定時に schema version 1 の compact JSON を stdout へ出力して終了します。CLI、condition form、stdin/stdout/stderr、CLOSED → OPEN と EOF/error の state machine、空の `side_effects` を記述し、duration の `first-non-empty-read-completion` 開始点と `immediate-condition-satisfaction` (`0s`) を含め、signal capability は実行中の build に合わせます。`--describe` は stdin を読まず、release monitor、初回 file probe、pre-release buffer を開始しません。exact な help は優先し、それ以外の併記はエラーです。event-FD interface は記述しません。
-- `--events-fd N` / `--events-fd=N` は専用 FD へ JSONL の `release-selected`、`stream-open` を OPEN 遷移中にこの順序で同期出力します。Unix では書き込み可能かつ既に nonblocking の pipe/FIFO/socket、Windows では書き込み可能と検証できる `PIPE_NOWAIT` pipe のみ受理します。無効または未対応の FD は stdin を読む前に設定エラー（終了コード 2）として拒否します。startup で release 済みなら stdin が blocked / empty でも両方を出力し、release 前の空 stdin EOF はどちらも出力しません。実行中に nonblocking mode を失った場合や write/short-write/EAGAIN 等の失敗時は観測を停止し、`events disabled: ...` の warning を一度だけベストエフォートで試み、data plane は継続します。FD とその mode は caller 所有とし、変更しません。
-- raw argument が完全一致する `-h` または `--help` は引数位置を問わず最優先で、複数指定でも help を一度だけ stdout へ出力して正常終了します。help 出力は末尾改行付きで、stdin を読まず、release monitor/readiness を開始しません。非完全一致の help 形式は通常の引数エラーです。help と `--version` や未知引数が併記された場合も help が優先され、引数エラー時に全文 help は自動出力しません。
-- file 条件は全対応環境で `os.Stat` 相当の probe を使い symlink をたどります。regular file は成立、存在しない path と dangling symlink は未成立として待機します。directory、FIFO、device、symlink loop、権限エラー、その他の stat error も未成立として診断なしで retry します。同一 path の反復指定は受理しますが、実体 path や大文字小文字による重複排除は行いません。polling 間隔と厳密な検知遅延は公開契約にしません。
-- stdin を読む前に全 file 条件の初回 probe を完了します。初回の stat error や non-regular 結果は pending として扱い、別の file が regular、`0s`、または入力前に届いた signal の release を妨げません。CLOSED 中も次回 probe で retry します。filesystem 上の変化時刻や probe 開始時刻の厳密な先後は保証しません。
-- EOF が解放前に到達しても遅延を短縮しません。入力が一度もなければタイマーを開始しません。空 stdin の EOF は release condition を待たず正常終了し、file monitor を停止します。データ受信後の EOF または read error は CLOSED のまま保持され、duration、datetime、signal、または file による解放後に held data を転送して EOF/error として終了します。
-- duration、datetime、設定済み signal、file 条件は OR で、一度開いたゲートは再び閉じません。OPEN を確定したら全 file monitor と time monitor を停止し、進行中の probe の完了を待たず、その後に届いた結果を無視します。OPEN 後、最初の stdout write より前でもゲートは OPEN とみなします。
-- 設定済みの SIGUSR1 / SIGUSR2 は最初の入力前から監視し、解放後もプロセス終了まで捕捉・無視します。duration、`0s`、datetime、または file が先に解放した場合も後続 signal でプロセスを終了させません。dam が解放条件として登録するのは設定済み signal のみです。未設定の SIGUSR1 / SIGUSR2 は gate を解放しません。通常の Go runtime はこれらの signal を捕捉して何もしませんが、プロセス環境によって扱いが変わるため、終了は保証しません。Windows その他の未対応環境では signal を含まない duration / datetime / file の構成（組合せ含む）を受理しますが、signal 設定を含む構成は明示的な引数エラーとして拒否します。
-- 入力をバイナリを含め byte-for-byte で保持し、通常のストリーム処理中の stdout はストリームデータ専用とします。help/version の情報出力は stdout、診断は stderr 専用です。
-- 解放前に保持するストリームデータは実装内部の有界バッファに保持し、空き容量までは短い read も集約し、満杯後は通常のパイプのバックプレッシャーを利用します。バッファ容量は公開契約ではなく、現在の `preReleaseBufferSize` も内部実装詳細として扱います。
-- タイマー待機中に stdin read がブロックしても、解放時刻に保持済みデータを書き出せる構造を維持します。進行中の read が返したデータは順序を崩さず、その後に転送します。
-- signal と file 以外の外部解放イベント、繰り返すゲート遷移、設定可能な polling 間隔やバッファ、ディスクへの退避、initially-open モードは現在の対象外です。
+## 仕様と実装の関係
+
+- 実装は `docs/SPEC.md` と共通インターフェース仕様に従います。仕様と実装が食い違う場合や、仕様が曖昧・矛盾している場合は、実装で解釈を決めずに、該当箇所と選択肢をまとめてユーザーに確認します。
+- `docs/SPEC.md` の変更は、変更案を示してユーザーの承認を得てから行います。実装の都合で仕様を黙って書き換えません。共通インターフェース仕様に問題を見つけた場合は、docs リポジトリへの変更案としてユーザーに報告します。
+- README、`--help`、GoDoc、診断メッセージは英語で書きます。`docs/SPEC.md` は日本語とします。
 
 ## リポジトリ構成
 

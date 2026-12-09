@@ -102,6 +102,11 @@ release workflow は `main.version` を注入してビルドし、Linux amd64 �
 - OS 固有コードに関係する変更では、対象 OS のテストまたはクロスコンパイル
 - PR の GitHub Actions が Ubuntu、macOS、Windows、race の各ジョブで成功すること
 
+## エージェントの設定ファイル
+
+- サブエージェントは、Codex 用を `.codex/agents/`、Claude Code 用を `.claude/agents/` に置きます。同じ名前のサブエージェントは同じ役割と指示を持つように保ちます。
+- スキルは、Codex 用を `.agents/skills/`、Claude Code 用を `.claude/skills/` に置き、内容を同一に保ちます。片方を変更したら、もう片方も同じコミットで変更します。
+
 ## PR レビュー対応
 
 - 指摘が現在の差分にも該当するか確認してから修正します。

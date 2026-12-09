@@ -188,11 +188,12 @@ OpenBSD と AIX では `--events-fd` を提供しない。指定された場合�
 ## 8. `--describe`（共通仕様 C2）
 
 - 単独で指定された場合に、1つのコンパクトな JSON オブジェクトと改行を標準出力に書く。`schema_version` は 1。
-- トップレベルのフィールド: `schema_version`、`name`（`dam`）、`version`、`cli_schema`、`stream_semantics`、`state_machine`、`side_effects`（空の配列）。**【v0.6.0】** `capabilities` を追加する（§11 の確認事項を参照）。
+- トップレベルのフィールド: `schema_version`、`name`（`dam`）、`version`、`cli_schema`、`stream_semantics`、`state_machine`、`side_effects`（空の配列）、**【v0.6.0】** `capabilities`。
 - 内容:
-  - `cli_schema`: オプション、`condition_forms`（` && ` の AND グループ、両方の `--or` の形、バッファの大きさの文法と置き場所、最後の値を使うこと）。duration の開始点 `first-non-empty-read-completion` と、`0s` の `immediate-condition-satisfaction`（それだけでは AND グループは成立しない）。signal 条件の対応可否は、実行中のビルドに合わせる。タイムゾーンなしの datetime は `process-local-timezone-at-startup`。
+  - `cli_schema`: オプション（**【v0.6.0】** `--events-fd` と `--pidfile` の指定方法を含む。実行環境で使えるかどうかに関わらず載せる）、`condition_forms`（` && ` の AND グループ、両方の `--or` の形、バッファの大きさの文法と置き場所、最後の値を使うこと）。duration の開始点 `first-non-empty-read-completion` と、`0s` の `immediate-condition-satisfaction`（それだけでは AND グループは成立しない）。signal 条件の対応可否は、実行中のビルドに合わせる。タイムゾーンなしの datetime は `process-local-timezone-at-startup`。
   - `stream_semantics`: 標準入力・標準出力・標準エラー出力の扱い。
   - `state_machine`: CLOSED → OPEN と EOF・エラーの状態遷移。データを保持したまま EOF やエラーを観測した場合、解放で `open` を確定してから最初の標準出力への書き込みをし、保持したバイトを書き終えた後、自動の `buffered-eof-complete` または `buffered-error-complete` で、観測済みの終わり方を追加の EOF、エラー、外部イベントなしに完了する。
+- **【v0.6.0】** `capabilities`: 実行環境で使える第2部の機能だけを載せる（共通仕様 C2、付録A-3）。Unix 系 OS では `{"pidfile": true, "events_fd": {"profile": "best-effort"}}`、Windows では `{"events_fd": {"profile": "best-effort"}}`、OpenBSD と AIX では `{"pidfile": true}`、その他の OS では空のオブジェクトとする。v0.5.x の「`--describe` は event-FD interface を記述しない」方針は改める。
 - `--describe` は標準入力を読まず、解放の監視、初回の file の調査、解放前のバッファの確保をしない。
 - `interface_version` は、共通仕様 v1 の確定まで出力しない（共通仕様 C2）。
 
@@ -253,8 +254,10 @@ OpenBSD と AIX では `--events-fd` を提供しない。指定された場合�
 
 破壊的変更があるので、マイナーバージョンを上げて v0.6.0 としてリリースし、README に移行の注意を書く。
 
-### 11.2 確認事項（実装前にユーザーが決める）
+### 11.2 決定事項
 
-1. **終了用シグナルの捕捉を `--pidfile` 指定時に限るか**: 後始末が必要なのは PID ファイルだけなので、未指定時は捕捉せず Go の既定の動作に任せる案とした（共通仕様 C4.1 の「後始末が不要なツールは捕捉しなくてよい」）。常に捕捉して re-raise しても、外から見える違いはない。
-2. **`--describe` の `capabilities` と `--events-fd` の記述**: v0.5.x の README と AGENTS.md は「`--describe` は event-FD interface を記述しない」としている。`capabilities` に `{"pidfile": true, "events_fd": {"profile": "best-effort"}}`（sigtap と同じ形式。使えない機能は含めない）を加えると、この方針を改めることになる。オプションの一覧に `--events-fd` と `--pidfile` を載せるかもあわせて決める。
-3. **メタ情報オプションの出力の失敗**: v0.5.x では、help、version、describe の標準出力への書き込みエラーは 1 である。v0.6.0 では、下流切断は 0（共通仕様 C1 の SHOULD）、その他の書き込みエラーは 1 のままとする案とした。
+| 番号 | 事項 | 決定 |
+|---|---|---|
+| D-1 | 終了用シグナルの捕捉 | `--pidfile` を指定した場合だけ捕捉し、後始末の後に re-raise する。未指定の場合は捕捉せず、Go の既定の動作で終了する（共通仕様 C4.1 の「後始末が不要なツールは捕捉しなくてよい」）。外から見える終了の仕方はどちらも同じ（§10.2） |
+| D-2 | `--describe` の `cli_schema` と `capabilities` | `cli_schema` には `--events-fd` と `--pidfile` の指定方法を、実行環境に関わらず載せる。`capabilities` には、実行環境で使える機能だけを載せる（§8） |
+| D-3 | メタ情報オプションの出力の失敗 | 下流切断は 0（共通仕様 C1）。その他の書き込みエラーは v0.5.x と同じ 1 |

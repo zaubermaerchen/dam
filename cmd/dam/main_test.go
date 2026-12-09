@@ -126,6 +126,7 @@ Notes:
 func TestDocumentationDescribesV040MigrationAndCurrentGrammar(t *testing.T) {
 	readme := readRepositoryDocumentation(t, "README.md")
 	agents := readRepositoryDocumentation(t, "AGENTS.md")
+	spec := readRepositoryDocumentation(t, "docs/SPEC.md")
 
 	migrationHeading := "## Migrating from v0.3.x"
 	migrationStart := strings.Index(readme, migrationHeading)
@@ -184,6 +185,8 @@ func TestDocumentationDescribesV040MigrationAndCurrentGrammar(t *testing.T) {
 		}
 	}
 
+	// docs/SPEC.md is the source of truth for the contract; AGENTS.md only
+	// points to it.
 	for _, want := range []string{
 		"dam CONDITION [--or CONDITION]... [--buffer-size SIZE]",
 		"dam --describe",
@@ -193,22 +196,27 @@ func TestDocumentationDescribesV040MigrationAndCurrentGrammar(t *testing.T) {
 		"file:",
 		"&&",
 		"latch",
-		"最初の非空 read",
+		"最初の空でない read",
 		"起動時",
-		"停止",
-		"signal を含まない duration / datetime / file の構成（組合せ含む）",
+		"止める",
+		"duration、datetime、file だけの構成（組み合わせを含む）",
 		"--describe",
-		"stdin を読まず",
+		"標準入力を読まず",
 		"--events-fd",
 		"release-selected",
 		"stream-open",
 	} {
-		if !strings.Contains(agents, want) {
-			t.Errorf("AGENTS.md is missing current-contract documentation %q", want)
+		if !strings.Contains(spec, want) {
+			t.Errorf("docs/SPEC.md is missing current-contract documentation %q", want)
 		}
 	}
-	if strings.Contains(agents, "--release-on") {
-		t.Error("AGENTS.md advertises removed --release-on syntax")
+	if !strings.Contains(agents, "docs/SPEC.md") {
+		t.Error("AGENTS.md does not point to docs/SPEC.md")
+	}
+	for name, doc := range map[string]string{"AGENTS.md": agents, "docs/SPEC.md": spec} {
+		if strings.Contains(doc, "--release-on") {
+			t.Errorf("%s advertises removed --release-on syntax", name)
+		}
 	}
 }
 

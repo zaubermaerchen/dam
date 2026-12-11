@@ -105,8 +105,9 @@ Options:
   --events-fd N
         Emit release-selected and stream-open JSONL events to an already
         nonblocking pipe, FIFO, or socket descriptor N (Windows: NOWAIT pipe).
-        Also accepted as --events-fd=N. Invalid descriptors fail at startup;
-        later transport failures disable events and attempt one warning.
+        N is an integer from 3 to 2147483647. Also accepted as --events-fd=N.
+        Invalid descriptors fail at startup; later transport failures disable
+        events and attempt one warning. Not supported on OpenBSD and AIX.
 
 Notes:
         Equivalent duration values and resolved datetime values share one
@@ -121,6 +122,11 @@ Notes:
 
   --describe
         Show a compact machine-readable JSON description and exit.
+
+Exit status:
+  0  success; on Unix-like systems also when the reader of stdout goes away
+  1  failure while running (read or write error)
+  2  startup validation error (stdin is not read, stdout is not written)
 `
 
 func TestDocumentationDescribesV040MigrationAndCurrentGrammar(t *testing.T) {
@@ -384,8 +390,12 @@ func TestRunTreatsNearHelpArgumentsAsErrors(t *testing.T) {
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var output, diagnostics bytes.Buffer
-			if status := run(args, strings.NewReader("input"), &output, &diagnostics); status == 0 {
-				t.Fatal("near-help argument unexpectedly succeeded")
+			input := &trackingReader{}
+			if status := run(args, input, &output, &diagnostics); status != 2 {
+				t.Fatalf("near-help argument status = %d, want 2", status)
+			}
+			if input.reads != 0 {
+				t.Fatalf("near-help argument read stdin %d times", input.reads)
 			}
 			if output.Len() != 0 {
 				t.Fatalf("near-help argument wrote stdout: %q", output.String())
@@ -1117,8 +1127,8 @@ func TestHeldBufferWritesChunksInReadOrder(t *testing.T) {
 
 func TestRunReportsSupportedDatetimeSyntaxInInvalidConditionDiagnostic(t *testing.T) {
 	var output, diagnostics bytes.Buffer
-	if status := run([]string{"term:TERM"}, strings.NewReader("input"), &output, &diagnostics); status == 0 {
-		t.Fatal("invalid condition unexpectedly succeeded")
+	if status := run([]string{"term:TERM"}, strings.NewReader("input"), &output, &diagnostics); status != 2 {
+		t.Fatalf("invalid condition status = %d, want 2", status)
 	}
 	const want = "invalid release condition \"term:TERM\": want duration:DURATION, datetime:YYYY-MM-DDTHH:MM[:SS], datetime:YYYY-MM-DDTHH:MM:SS[Z|+HH:MM|-HH:MM], signal:USR1, signal:SIGUSR1, signal:USR2, signal:SIGUSR2, or file:PATH\n"
 	if got := diagnostics.String(); got != want {
@@ -1141,7 +1151,7 @@ func TestRunReportsInvalidDatetimeBeforeStartingRuntime(t *testing.T) {
 		cleanup()
 		t.Fatal("invalid datetime started runtime cleanup")
 	}
-	if status == 0 || ready || input.reads != 0 || output.Len() != 0 {
+	if status != 2 || ready || input.reads != 0 || output.Len() != 0 {
 		t.Fatalf("status=%d ready=%t reads=%d stdout=%q", status, ready, input.reads, output.String())
 	}
 	if got := diagnostics.String(); !strings.Contains(got, "datetime:2026-02-29T12:00") || !strings.Contains(got, "not a valid local datetime") {
@@ -1392,13 +1402,27 @@ func TestRunRejectsInvalidArguments(t *testing.T) {
 		{name: "version extra", args: []string{"--version", "extra"}},
 		{name: "invalid", args: []string{"not-a-duration"}},
 		{name: "negative", args: []string{"-1s"}},
+		{name: "unknown option", args: []string{"--no-such-option", "duration:1s"}},
+		{name: "or without condition", args: []string{"--or", "duration:1s"}},
+		{name: "buffer size missing value", args: []string{"duration:1s", "--buffer-size"}},
+		{name: "buffer size invalid", args: []string{"duration:1s", "--buffer-size", "0"}},
+		{name: "events fd missing value", args: []string{"duration:1s", "--events-fd"}},
+		{name: "events fd not a number", args: []string{"duration:1s", "--events-fd", "x"}},
+		{name: "events fd too small", args: []string{"duration:1s", "--events-fd=2"}},
+		{name: "events fd above int32", args: []string{"duration:1s", "--events-fd=2147483648"}},
+		{name: "events fd above uint32", args: []string{"duration:1s", "--events-fd=4294967299"}},
+		{name: "events fd above uint64", args: []string{"duration:1s", "--events-fd=18446744073709551616"}},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var output, diagnostics bytes.Buffer
-			if status := run(test.args, strings.NewReader("input"), &output, &diagnostics); status == 0 {
-				t.Fatal("invalid arguments unexpectedly succeeded")
+			input := &trackingReader{}
+			if status := run(test.args, input, &output, &diagnostics); status != 2 {
+				t.Fatalf("invalid arguments status = %d, want 2", status)
+			}
+			if input.reads != 0 {
+				t.Fatalf("invalid arguments read stdin %d times", input.reads)
 			}
 			if output.Len() != 0 {
 				t.Fatalf("invalid arguments wrote stdout: %q", output.String())

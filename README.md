@@ -148,7 +148,11 @@ itself provide a release condition.
 dedicated, already nonblocking writable pipe, FIFO, or socket descriptor on
 Unix, or a verifiable `PIPE_NOWAIT` pipe handle on Windows. Regular files and
 blocking descriptors are rejected at startup with exit status 2 before stdin
-is read. A successful OPEN transition emits exactly two
+is read. N must be between 3 and 2147483647, the C `int` maximum; larger
+values are rejected with exit status 2. OpenBSD and AIX do not provide
+`--events-fd`: the option fails there with exit status 2 and a diagnostic. On
+Unix-like systems `dam` sets `FD_CLOEXEC` on descriptor N and on its internal
+duplicate, and never changes N's status flags such as `O_NONBLOCK`. A successful OPEN transition emits exactly two
 records, `release-selected` followed by `stream-open`, before the release
 becomes visible to the data path. This also applies to a startup-satisfied
 condition when stdin is still blocked or empty; an empty stdin that reaches
@@ -256,6 +260,20 @@ Its full list of changes is in [docs/SPEC.md](docs/SPEC.md) §11.
   with status 0. Earlier versions were terminated by `SIGPIPE` (status 141 in a
   shell). Scripts that checked for 141 should check for 0 instead. Other
   platforms keep exiting with status 1 and a diagnostic.
+- Every startup validation error now exits with status 2: unknown options,
+  misplaced `--or`, invalid conditions, `--buffer-size` and `--events-fd`
+  values and descriptors, `--version` or `--describe` with extra arguments,
+  and signal conditions on platforms without signal support. Earlier versions
+  exited with status 1 for all of these except an invalid `--events-fd`
+  descriptor, which already exited with 2. Such errors read no stdin and write
+  nothing to stdout. `dam` waits at most 200ms for the diagnostic, which may
+  be lost, so a closed or blocked stderr neither kills `dam` nor prevents
+  status 2.
+- `--events-fd N` now accepts only values up to 2147483647. On OpenBSD and AIX
+  it is rejected with exit status 2 (earlier versions accepted it and then
+  failed to validate the descriptor).
+- `dam` now also sets `FD_CLOEXEC` on the `--events-fd` descriptor you pass, not
+  only on its internal duplicate.
 
 ## Migrating from v0.3.x
 
@@ -342,7 +360,9 @@ monitoring contract.
   termination for an unconfigured signal.
 - stdout contains stream data during normal operation. Help and version
   information are written to stdout; other usage messages and I/O errors are
-  written to stderr and cause a non-zero exit status.
+  written to stderr. Startup validation errors (arguments, `--events-fd`,
+  unsupported signal conditions) exit with status 2; failures while running,
+  such as read and write errors, exit with status 1.
 - On Unix-like systems, if the reader of stdout goes away (a write fails with
   `EPIPE`), `dam` stops and exits with status 0 without a diagnostic. It is not
   terminated by `SIGPIPE`, and a closed stderr does not terminate it either.

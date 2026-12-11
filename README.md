@@ -255,6 +255,12 @@ exit "$status"
 ```
 
 The PID in the file is the PID of `dam`, here also available as `$!`.
+`input.log` must not be empty: with only `signal:USR1` and some held input,
+`dam` cannot exit on its own before it receives the signal, so once the PID
+file exists the PID still belongs to `dam`. The shell cannot close the gap
+between checking the file and sending the signal completely: if `dam` ends in
+between anyway (empty input, or a termination signal from elsewhere), the shell
+reaps it and the signal could reach a process that reused its PID.
 
 Operational notes:
 

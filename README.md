@@ -235,17 +235,19 @@ service), or `$XDG_RUNTIME_DIR` (for a user), not a shared one such as `/tmp`.
 
 The example uses a fresh directory per run, so a file left by an earlier run
 can neither be mistaken for this run's file nor hide a startup failure.
-`mktemp -d` creates a directory that only the current user can write to. It
-waits until the file exists or the pipeline has ended (for example because
-`dam` exited with status 2), and sends the signal only in the first case:
+`mktemp -d` creates a directory that only the current user can write to, and
+the example stops if it fails. It waits for `dam` itself: until the PID file
+exists or `dam` has exited (for example with status 2), whatever the rest of
+the pipeline does, and sends the signal only in the first case:
 
 ```sh
-dir=$(mktemp -d)
-(producer | dam --pidfile "$dir/dam.pid" signal:USR1 | consumer) &
+dir=$(mktemp -d) || exit 1
+(producer | { dam --pidfile "$dir/dam.pid" signal:USR1; echo "$?" >"$dir/status"; } | consumer) &
 job=$!
-while [ ! -e "$dir/dam.pid" ] && kill -0 "$job" 2>/dev/null; do sleep 0.1; done
+until [ -e "$dir/dam.pid" ] || [ -e "$dir/status" ]; do sleep 0.1; done
 pid=$(cat "$dir/dam.pid" 2>/dev/null) && kill -USR1 "$pid"
 wait "$job"
+echo "dam exited with status $(cat "$dir/status")"
 rm -rf "$dir"
 ```
 

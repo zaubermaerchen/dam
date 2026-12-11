@@ -125,6 +125,11 @@ func installPidfileHooks(point string) {
 		}
 	}
 	switch point {
+	case "output-write":
+		// Reports once, right before the first write that forwards data to
+		// stdout. The report does not depend on pipe capacity or page size.
+		var once sync.Once
+		hookBeforeOutputWrite = func() { once.Do(func() { say("writing") }) }
 	case "startup":
 		hookStartup = termSelf
 	case "pidfile-failure":
@@ -533,65 +538,6 @@ func waitPidfile(t *testing.T, p *pfProc, path string) {
 	}
 }
 
-// pfPipeCapacity measures how many bytes a pipe accepts, with the same write
-// pattern waitStdinConsumed uses, before anybody reads from it.
-func pfPipeCapacity(t *testing.T) int {
-	t.Helper()
-	var fds [2]int
-	if err := syscall.Pipe(fds[:]); err != nil {
-		t.Fatal(err)
-	}
-	defer syscall.Close(fds[0])
-	defer syscall.Close(fds[1])
-	if err := syscall.SetNonblock(fds[1], true); err != nil {
-		t.Fatal(err)
-	}
-	total := 0
-	chunk := make([]byte, 1024)
-	for {
-		n, err := syscall.Write(fds[1], chunk)
-		if err == syscall.EAGAIN {
-			return total
-		}
-		if err == syscall.EINTR {
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		total += n
-	}
-}
-
-// waitStdinConsumed feeds stdin until it has accepted more than a pipe holds,
-// which only happens once dam read from it. With stdout full and unread, dam
-// then cannot read again: it is writing (or about to write) the data it read.
-// The write end is O_NONBLOCK only inside this helper.
-func (p *pfProc) waitStdinConsumed() {
-	p.t.Helper()
-	capacity := pfPipeCapacity(p.t)
-	if err := syscall.SetNonblock(p.stdinW, true); err != nil {
-		p.t.Fatal(err)
-	}
-	chunk := make([]byte, 1024)
-	total := 0
-	until := time.Now().Add(pfDeadline)
-	for total <= capacity {
-		n, err := syscall.Write(p.stdinW, chunk)
-		if err == nil {
-			total += n
-			continue
-		}
-		if err != syscall.EAGAIN && err != syscall.EINTR {
-			p.t.Fatal(err)
-		}
-		if time.Now().After(until) {
-			p.t.Fatalf("dam never consumed stdin (accepted %d bytes, pipe capacity %d)", total, capacity)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 func pfPidfile(t *testing.T) string { return filepath.Join(t.TempDir(), "dam.pid") }
 
 func TestPidfileProcessReleaseBySignalAfterReadinessAndRemovalAtEOF(t *testing.T) {
@@ -654,6 +600,39 @@ func TestPidfileProcessRemovedOnRuntimeWriteError(t *testing.T) {
 	}
 }
 
+// A runtime failure must remove the PID file and exit 1 even when its
+// diagnostic cannot be written: the PID file goes first and the diagnostic
+// waits for at most a bound (SPEC §7, §10.2; shared spec C6).
+func TestPidfileProcessRuntimeFailureWithBlockedStderrStillExits(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("/dev/full is unavailable: %v", err)
+	}
+	t.Cleanup(func() { full.Close() })
+	for _, withPidfile := range []bool{true, false} {
+		name := "without pidfile"
+		if withPidfile {
+			name = "with pidfile"
+		}
+		t.Run(name, func(t *testing.T) {
+			args := []string{"duration:0s"}
+			path := pfPidfile(t)
+			if withPidfile {
+				args = append(args, "--pidfile", path)
+			}
+			p := pfStart(t, pfOpts{args: args, stdout: full, stderr: fullPipeWriter(t)})
+			if withPidfile {
+				waitPidfile(t, p, path)
+			}
+			p.writeStdin("payload")
+			p.expectExited(1)
+			if pathExists(path) {
+				t.Fatal("PID file was not removed")
+			}
+		})
+	}
+}
+
 func TestPidfileProcessExistingFileExitsTwoUntouched(t *testing.T) {
 	path := pfPidfile(t)
 	if err := os.WriteFile(path, []byte("existing\n"), 0o600); err != nil {
@@ -698,12 +677,20 @@ func TestPidfileProcessTerminationSignals(t *testing.T) {
 		{syscall.SIGHUP, "HUP"},
 	} {
 		t.Run(sig.name+"/stdout write blocked", func(t *testing.T) {
-			// stdout is a full pipe nobody reads: the gate is open and dam is
-			// stuck writing data. The termination must not wait for that I/O.
+			// stdout is a full pipe nobody reads and the gate is open, so dam
+			// is about to write (and then stuck writing) the data it read. The
+			// termination must not wait for that I/O. The hook reports right
+			// before the write, so the test does not infer progress from pipe
+			// capacity or page size. It cannot prove that write(2) is already
+			// blocked; the assertions hold whether the signal arrives just
+			// before or during the write.
 			path := pfPidfile(t)
-			p := pfStart(t, pfOpts{args: []string{"duration:0s", "--pidfile", path}, stdout: fullPipeWriter(t)})
+			p := pfStart(t, pfOpts{args: []string{"duration:0s", "--pidfile", path}, stdout: fullPipeWriter(t), hook: "output-write", report: true})
 			waitPidfile(t, p, path)
-			p.waitStdinConsumed()
+			p.writeStdin("payload")
+			if got := p.nextReport(); got != "writing" {
+				t.Fatalf("report = %q, want writing", got)
+			}
 
 			p.kill(sig.sig)
 			p.expectSignaled(sig.sig)

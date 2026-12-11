@@ -233,11 +233,20 @@ who can write to the directory could replace the file in between. Use a private
 directory such as one created by systemd's `RuntimeDirectory=`, `/run` (for a
 service), or `$XDG_RUNTIME_DIR` (for a user), not a shared one such as `/tmp`.
 
-```bash
-producer | dam --pidfile "$XDG_RUNTIME_DIR/dam.pid" signal:USR1 | consumer &
-until [ -e "$XDG_RUNTIME_DIR/dam.pid" ]; do sleep 0.1; done
-kill -USR1 "$(cat "$XDG_RUNTIME_DIR/dam.pid")"
-wait
+The example uses a fresh directory per run, so a file left by an earlier run
+can neither be mistaken for this run's file nor hide a startup failure.
+`mktemp -d` creates a directory that only the current user can write to. It
+waits until the file exists or the pipeline has ended (for example because
+`dam` exited with status 2), and sends the signal only in the first case:
+
+```sh
+dir=$(mktemp -d)
+(producer | dam --pidfile "$dir/dam.pid" signal:USR1 | consumer) &
+job=$!
+while [ ! -e "$dir/dam.pid" ] && kill -0 "$job" 2>/dev/null; do sleep 0.1; done
+pid=$(cat "$dir/dam.pid" 2>/dev/null) && kill -USR1 "$pid"
+wait "$job"
+rm -rf "$dir"
 ```
 
 Operational notes:

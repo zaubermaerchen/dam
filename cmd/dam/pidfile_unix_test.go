@@ -362,3 +362,136 @@ func TestTerminationSignalsSkipSignalsIgnoredAtStartup(t *testing.T) {
 		})
 	}
 }
+
+// orderWriter records whether the PID file still existed when the diagnostic
+// was written.
+type orderWriter struct {
+	path string
+	mu   sync.Mutex
+	seen []bool
+}
+
+func (w *orderWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.seen = append(w.seen, pathExists(w.path))
+	return len(p), nil
+}
+
+// Every exit that returns a status claims the exit and removes the PID file
+// before its diagnostic is written, so a stalled stderr cannot keep the file
+// (SPEC §7, §10.2; shared spec C6).
+func TestPidfileIsRemovedBeforeRuntimeDiagnostic(t *testing.T) {
+	boom := errors.New("boom")
+	for name, tc := range map[string]struct {
+		args   []string
+		input  func() io.Reader
+		output io.Writer
+	}{
+		"stdout write error": {
+			args:   []string{"duration:0s"},
+			input:  func() io.Reader { return strings.NewReader("payload") },
+			output: failingWriter{boom},
+		},
+		"stdin read error": {
+			args:   []string{"duration:0s"},
+			input:  func() io.Reader { return errorReader{err: boom} },
+			output: io.Discard,
+		},
+		"buffered error completion": {
+			args:   []string{"duration:20ms"},
+			input:  func() io.Reader { return dataThenReader("held", boom) },
+			output: io.Discard,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := pidfileTestPath(t)
+			diagnostics := &orderWriter{path: path}
+			status, cleanup := execute(append(slices.Clone(tc.args), "--pidfile", path), tc.input(), tc.output, diagnostics)
+			if cleanup != nil {
+				defer cleanup()
+			}
+			if status != 1 {
+				t.Fatalf("status = %d, want 1", status)
+			}
+			diagnostics.mu.Lock()
+			defer diagnostics.mu.Unlock()
+			if len(diagnostics.seen) == 0 {
+				t.Fatal("no diagnostic was written")
+			}
+			for _, existed := range diagnostics.seen {
+				if existed {
+					t.Fatal("PID file still existed when the diagnostic was written")
+				}
+			}
+		})
+	}
+}
+
+// The value of an option that takes a separate value is never a meta option,
+// matching how internal/cli consumes it: "--pidfile --describe" runs with a
+// PID file named "--describe", like "--pidfile=--describe" (SPEC §3.4).
+func TestMetaOptionLookalikesConsumedAsOptionValues(t *testing.T) {
+	dir := t.TempDir()
+	oldDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldDir) })
+
+	for name, tc := range map[string]struct {
+		args       []string
+		wantStatus int
+		wantPath   string // PID file created while running; empty if the run does not start
+		wantDiag   string
+	}{
+		"pidfile space describe":  {args: []string{"duration:0s", "--pidfile", "--describe"}, wantStatus: 0, wantPath: "--describe"},
+		"pidfile equals describe": {args: []string{"duration:0s", "--pidfile=--describe"}, wantStatus: 0, wantPath: "--describe"},
+		"pidfile space version":   {args: []string{"duration:0s", "--pidfile", "--version"}, wantStatus: 0, wantPath: "--version"},
+		"pidfile first, describe is the value": {
+			args: []string{"--pidfile", "--describe", "duration:0s"}, wantStatus: 0, wantPath: "--describe",
+		},
+		"pidfile value then real describe": {
+			args: []string{"--pidfile", "--pidfile", "--describe"}, wantStatus: 2, wantDiag: "--describe must be specified alone",
+		},
+		"events-fd space describe":   {args: []string{"duration:0s", "--events-fd", "--describe"}, wantStatus: 2, wantDiag: "invalid --events-fd value"},
+		"buffer-size space describe": {args: []string{"duration:0s", "--buffer-size", "--describe"}, wantStatus: 2, wantDiag: "buffer"},
+		"or does not consume describe": {
+			args: []string{"duration:0s", "--or", "--describe"}, wantStatus: 2, wantDiag: "--describe must be specified alone",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stdout, diagnostics strings.Builder
+			var seen bool
+			status, cleanup := executeWithReady(tc.args, strings.NewReader(""), &stdout, &diagnostics, func() {
+				seen = pathExists(filepath.Join(dir, tc.wantPath))
+			})
+			if cleanup != nil {
+				defer cleanup()
+			}
+			if status != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; diagnostics = %q", status, tc.wantStatus, diagnostics.String())
+			}
+			if strings.Contains(stdout.String(), "schema_version") || strings.HasPrefix(stdout.String(), "dam ") {
+				t.Fatalf("stdout = %q, want no describe or version output", stdout.String())
+			}
+			if tc.wantPath != "" {
+				if !seen {
+					t.Fatalf("PID file %q did not exist while running", tc.wantPath)
+				}
+				if pathExists(filepath.Join(dir, tc.wantPath)) {
+					t.Fatalf("PID file %q was not removed", tc.wantPath)
+				}
+			}
+			if strings.Contains(tc.wantDiag, "alone") != strings.Contains(diagnostics.String(), "specified alone") {
+				t.Fatalf("diagnostics = %q, want %q", diagnostics.String(), tc.wantDiag)
+			}
+			if tc.wantDiag != "" && !strings.Contains(diagnostics.String(), tc.wantDiag) {
+				t.Fatalf("diagnostics = %q, want %q", diagnostics.String(), tc.wantDiag)
+			}
+		})
+	}
+}

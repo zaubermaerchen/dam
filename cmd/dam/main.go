@@ -129,6 +129,11 @@ func main() {
 // point (nil in production) that lets tests observe when probes run.
 var testFileProbe func(path string) (bool, error)
 
+// hookBeforeOutputWrite is a test-only injection point (nil in production). It
+// runs right before every write that forwards stream data to stdout, so a test
+// can learn that dam reached the write without relying on pipe capacity.
+var hookBeforeOutputWrite func()
+
 func execute(args []string, input io.Reader, output, diagnostics io.Writer) (int, func()) {
 	return executeWithClock(args, input, output, diagnostics, nil, defaultRuntimeClock())
 }
@@ -179,7 +184,7 @@ func executeWithClock(args []string, input io.Reader, output, diagnostics io.Wri
 func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnostics io.Writer, ready func(), clock runtimeClock, exitWait *func()) (int, func()) {
 	if slices.Contains(args, "-h") || slices.Contains(args, "--help") {
 		if err := writeAll(output, []byte(helpText)); err != nil {
-			return writeFailureStatus(diagnostics, err), nil
+			return reportFailure(diagnostics, err), nil
 		}
 		return 0, nil
 	}
@@ -189,14 +194,14 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 			return failPreStart(diagnostics, fmt.Errorf("--describe must be specified alone")), nil
 		}
 		if err := printDescription(output); err != nil {
-			return writeFailureStatus(diagnostics, err), nil
+			return reportFailure(diagnostics, err), nil
 		}
 		return 0, nil
 	}
 
 	if len(args) == 1 && args[0] == "--version" {
 		if err := writeAll(output, []byte(fmt.Sprintf("dam %s\n", version))); err != nil {
-			return writeFailureStatus(diagnostics, err), nil
+			return reportFailure(diagnostics, err), nil
 		}
 		return 0, nil
 	}
@@ -286,9 +291,9 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 	select {
 	case <-gate.selected():
 		if err := gate.commitOpen(); err != nil {
-			writeDiagnostic(diagnostics, err)
 			pidfile.finishNormal(diagnostics)
 			cleanup()
+			writeDiagnostic(diagnostics, err)
 			return exitFailure, release
 		}
 	default:
@@ -301,14 +306,36 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 		ready()
 	}
 
-	if err := forwardWithReleaseAndBuffer(inputErrorTagger{r: input}, output, gate.selected(), engine.Failures(), gate.commitOpen, gate.completeEmpty, config.bufferSize, engine.StartDurations); err != nil {
-		status := writeFailureStatus(diagnostics, err)
+	streamOutput := output
+	if hookBeforeOutputWrite != nil {
+		streamOutput = hookedWriter{w: output, before: hookBeforeOutputWrite}
+	}
+	if err := forwardWithReleaseAndBuffer(inputErrorTagger{r: input}, streamOutput, gate.selected(), engine.Failures(), gate.commitOpen, gate.completeEmpty, config.bufferSize, engine.StartDurations); err != nil {
+		// Claim the exit and remove the PID file before the diagnostic, which
+		// may stall on a full stderr (shared spec C6).
+		report := isFailureReported(err)
 		pidfile.finishNormal(diagnostics)
 		cleanup()
-		return status, release
+		if !report {
+			return 0, release
+		}
+		writeDiagnostic(diagnostics, err)
+		return exitFailure, release
 	}
 	pidfile.finishNormal(diagnostics)
 	return 0, release
+}
+
+// hookedWriter runs before before every write. It is used only when the test
+// hook is set, so production keeps the plain writer and its ReaderFrom path.
+type hookedWriter struct {
+	w      io.Writer
+	before func()
+}
+
+func (h hookedWriter) Write(p []byte) (int, error) {
+	h.before()
+	return h.w.Write(p)
 }
 
 // startDuration must be nonnil; callers without duration monitoring pass a no-op.
@@ -749,13 +776,20 @@ func writeAll(output io.Writer, data []byte) error {
 	return nil
 }
 
-// writeFailureStatus maps a failure to an exit status. A write failing with
-// EPIPE (where supported, see isDownstreamDisconnect) means the downstream reader went away, which is a normal way for a
-// filter to end (SPEC §10.2, D-3; interface spec C5): it exits 0 without a
-// diagnostic. Any other failure is reported and exits 1.
-func writeFailureStatus(diagnostics io.Writer, err error) int {
+// isFailureReported reports whether a failure ends the run with status 1 and a
+// diagnostic. A write failing with EPIPE (where supported, see
+// isDownstreamDisconnect) means the downstream reader went away, which is a
+// normal way for a filter to end (SPEC §10.2, D-3; interface spec C5): it exits
+// 0 without a diagnostic.
+func isFailureReported(err error) bool {
 	var inputErr *inputError
-	if isDownstreamDisconnect(err) && !errors.As(err, &inputErr) {
+	return !(isDownstreamDisconnect(err) && !errors.As(err, &inputErr))
+}
+
+// reportFailure is for exits that have no PID file to remove: it maps the
+// failure to its exit status and writes the diagnostic.
+func reportFailure(diagnostics io.Writer, err error) int {
+	if !isFailureReported(err) {
 		return 0
 	}
 	writeDiagnostic(diagnostics, err)
@@ -784,6 +818,9 @@ func (t inputErrorTagger) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// writeDiagnostic reports a runtime failure. Like the pre-start diagnostics it
+// waits for the write for at most diagFlushTimeout, so a stalled stderr cannot
+// hold the process after the PID file was removed (shared spec C6).
 func writeDiagnostic(diagnostics io.Writer, err error) {
-	_, _ = fmt.Fprintln(diagnostics, err)
+	writePreStartDiagnostic(diagnostics, err)
 }

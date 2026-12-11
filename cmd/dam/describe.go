@@ -133,10 +133,19 @@ type stateTransition struct {
 
 type sideEffect struct{}
 
+// describeRequested reports whether --describe appears as an argument of its
+// own. The separate value of --pidfile, --events-fd and --buffer-size is not
+// an option, exactly as internal/cli consumes it, so "--pidfile --describe"
+// means the same as "--pidfile=--describe". --or does not take part: its next
+// argument is parsed as a condition, and a "--"-prefixed one is an unknown
+// option there, never a value.
 func describeRequested(args []string) bool {
-	for _, arg := range args {
-		if arg == "--describe" {
+	for index := 0; index < len(args); index++ {
+		switch args[index] {
+		case "--describe":
 			return true
+		case "--pidfile", "--events-fd", "--buffer-size":
+			index++
 		}
 	}
 	return false

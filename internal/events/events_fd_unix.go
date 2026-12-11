@@ -1,9 +1,11 @@
-//go:build aix || darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd || solaris
+//go:build darwin || dragonfly || freebsd || illumos || linux || netbsd || solaris
 
 package events
 
 // This file accepts only already-nonblocking Unix pipes and sockets so event
-// writes never change the caller's shared open file description.
+// writes never change the caller's shared open file description. OpenBSD and
+// AIX are excluded because their syscall packages cannot call fcntl(2), which
+// the validation needs (SPEC §6.3); events_fd_unsupported.go covers them.
 
 import (
 	"fmt"
@@ -27,7 +29,12 @@ func openEventFD(fd int) (eventFD, error) {
 	if err != nil {
 		return nil, err
 	}
+	// FD_CLOEXEC goes on both descriptors (shared spec G5), but only after
+	// validation has passed so a rejected descriptor is left untouched. It is
+	// a descriptor flag, not a status flag: the shared open file description
+	// (O_NONBLOCK) stays the caller's.
 	syscall.CloseOnExec(duplicate)
+	syscall.CloseOnExec(fd)
 	return &unixEventFD{file: os.NewFile(uintptr(duplicate), "dam events"), fd: duplicate}, nil
 }
 

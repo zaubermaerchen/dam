@@ -69,8 +69,9 @@ Options:
   --events-fd N
         Emit release-selected and stream-open JSONL events to an already
         nonblocking pipe, FIFO, or socket descriptor N (Windows: NOWAIT pipe).
-        Also accepted as --events-fd=N. Invalid descriptors fail at startup;
-        later transport failures disable events and attempt one warning.
+        N is an integer from 3 to 2147483647. Also accepted as --events-fd=N.
+        Invalid descriptors fail at startup; later transport failures disable
+        events and attempt one warning. Not supported on OpenBSD and AIX.
 
 Notes:
         Equivalent duration values and resolved datetime values share one
@@ -85,6 +86,11 @@ Notes:
 
   --describe
         Show a compact machine-readable JSON description and exit.
+
+Exit status:
+  0  success; on Unix-like systems also when the reader of stdout goes away
+  1  failure while running (read or write error)
+  2  startup validation error (stdin is not read, stdout is not written)
 `
 
 var version = "dev"
@@ -163,8 +169,7 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 
 	if describeRequested(args) {
 		if len(args) != 1 {
-			writeDiagnostic(diagnostics, fmt.Errorf("--describe must be specified alone"))
-			return 1, nil
+			return failPreStart(diagnostics, fmt.Errorf("--describe must be specified alone")), nil
 		}
 		if err := printDescription(output); err != nil {
 			return writeFailureStatus(diagnostics, err), nil
@@ -182,13 +187,11 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 	clock = clock.normalized()
 	config, err := parseConfigAt(args, clock.location)
 	if err != nil {
-		writeDiagnostic(diagnostics, err)
-		return 1, nil
+		return failPreStart(diagnostics, err), nil
 	}
 	eventSink, err := events.New(config.eventsFD, diagnostics)
 	if err != nil {
-		writeDiagnostic(diagnostics, err)
-		return 2, nil
+		return failPreStart(diagnostics, err), nil
 	}
 
 	if exitWait != nil {
@@ -200,9 +203,8 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 		NewTimer: clock.newTimer,
 	})
 	if err != nil {
-		writeDiagnostic(diagnostics, err)
 		eventSink.Close()
-		return 1, nil
+		return failPreStart(diagnostics, err), nil
 	}
 	gate := newReleaseGate(engine, eventSink)
 	cleanup := func() {
@@ -210,9 +212,15 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 		eventSink.Close()
 	}
 	if err := engine.Start(); err != nil {
-		writeDiagnostic(diagnostics, err)
 		cleanup()
-		return 1, cleanup
+		// Only an unsupported signal condition is a validation error; Start
+		// has read nothing yet, but other failures are not the caller's
+		// mistake (SPEC §9).
+		if errors.Is(err, condition.ErrSignalUnsupported) {
+			return failPreStart(diagnostics, err), cleanup
+		}
+		writeDiagnostic(diagnostics, err)
+		return exitFailure, cleanup
 	}
 	// A condition can be selected during startup (notably duration:0s or an
 	// already-regular file). Commit that transition before the first stdin
@@ -223,7 +231,7 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 		if err := gate.commitOpen(); err != nil {
 			writeDiagnostic(diagnostics, err)
 			cleanup()
-			return 1, cleanup
+			return exitFailure, cleanup
 		}
 	default:
 	}
@@ -687,7 +695,7 @@ func writeFailureStatus(diagnostics io.Writer, err error) int {
 		return 0
 	}
 	writeDiagnostic(diagnostics, err)
-	return 1
+	return exitFailure
 }
 
 // inputError marks a failure that came from reading stdin. An EPIPE on the

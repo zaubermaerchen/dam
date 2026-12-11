@@ -4,11 +4,16 @@ package events
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 	"time"
 )
+
+// ErrUnsupported is returned by New on targets without an event-FD transport
+// (SPEC §2, §6.3).
+var ErrUnsupported = errors.New("--events-fd is not supported on this platform")
 
 type eventFD interface {
 	Write([]byte) (int, error)
@@ -33,6 +38,9 @@ type Sink struct {
 func New(fd *int, diagnostics io.Writer) (*Sink, error) {
 	if fd == nil {
 		return nil, nil
+	}
+	if !Supported() {
+		return nil, ErrUnsupported
 	}
 	writer, err := openEventFD(*fd)
 	if err != nil {

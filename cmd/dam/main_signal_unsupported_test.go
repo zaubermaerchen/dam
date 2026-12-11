@@ -26,8 +26,8 @@ func TestRunRejectsEverySignalBearingExpressionOnUnsupportedPlatforms(t *testing
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			input := &trackingReader{}
 			var output, diagnostics bytes.Buffer
-			if status := run(args, input, &output, &diagnostics); status == 0 {
-				t.Fatal("signal-bearing expression unexpectedly succeeded")
+			if status := run(args, input, &output, &diagnostics); status != 2 {
+				t.Fatalf("signal status = %d, want 2", status)
 			}
 			if input.reads != 0 {
 				t.Fatalf("unsupported signal read stdin %d times", input.reads)

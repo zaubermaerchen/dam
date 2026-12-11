@@ -3,7 +3,9 @@ package cli
 // Package cli parses dam's command-line conditions and runtime options.
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -395,16 +397,28 @@ func parseBufferSize(value string) (int, error) {
 	return int(bytes * multiplier), nil
 }
 
+// maxEventsFD is the C int maximum (shared spec O2.1; SPEC §6.2). Larger
+// values are rejected because the kernel may use only the low 32 bits and
+// reach a different descriptor.
+const maxEventsFD = math.MaxInt32
+
 func parseEventsFD(value string) (int, error) {
 	if value == "" {
 		return 0, fmt.Errorf("invalid --events-fd value %q", value)
 	}
 	parsed, err := strconv.ParseUint(value, 10, 64)
 	if err != nil {
+		// A digit string that only overflows uint64 is out of range, not
+		// "not a number".
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, fmt.Errorf("invalid --events-fd value %q: out of range, want an integer between 3 and %d", value, maxEventsFD)
+		}
 		return 0, fmt.Errorf("invalid --events-fd value %q", value)
 	}
-	maxInt := uint64(^uint(0) >> 1)
-	if parsed < 3 || parsed > maxInt {
+	if parsed > maxEventsFD {
+		return 0, fmt.Errorf("invalid --events-fd value %q: out of range, want an integer between 3 and %d", value, maxEventsFD)
+	}
+	if parsed < 3 {
 		return 0, fmt.Errorf("invalid --events-fd value %q: want an integer >= 3", value)
 	}
 	return int(parsed), nil

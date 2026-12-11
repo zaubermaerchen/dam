@@ -43,12 +43,20 @@ func closedPipeWriter(t *testing.T) *os.File {
 
 func runDownstreamHelper(t *testing.T, args, stdin string, stdout, stderr *os.File) syscall.WaitStatus {
 	t.Helper()
+	return runDownstreamHelperWithFiles(t, args, stdin, stdout, stderr, nil)
+}
+
+// runDownstreamHelperWithFiles also passes extra as inherited descriptors
+// starting at 3 (exec.Cmd.ExtraFiles).
+func runDownstreamHelperWithFiles(t *testing.T, args, stdin string, stdout, stderr *os.File, extra []*os.File) syscall.WaitStatus {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDownstreamHelperProcess$")
 	// GORACE avoids the ~1s sleep a race-enabled binary adds at exit.
 	cmd.Env = append(os.Environ(), "DAM_DOWNSTREAM_HELPER_ARGS="+args, "GORACE=atexit_sleep_ms=0")
 	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	cmd.ExtraFiles = extra
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -139,9 +147,7 @@ func TestClosedStderrDoesNotKillOnArgumentError(t *testing.T) {
 	if status.Signaled() {
 		t.Fatalf("killed by signal %v, want normal exit", status.Signal())
 	}
-	// Only "exited with a non-zero status" is pinned: issue #87 changes
-	// argument errors from 1 to 2.
-	if !status.Exited() || status.ExitStatus() == 0 {
-		t.Fatalf("status = %v, want exited (not signaled) with a non-zero status", status)
+	if !status.Exited() || status.ExitStatus() != 2 {
+		t.Fatalf("status = %v, want exit 2", status)
 	}
 }

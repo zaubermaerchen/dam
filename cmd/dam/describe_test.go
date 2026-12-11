@@ -112,8 +112,8 @@ func TestRunDescribeRejectsCombinations(t *testing.T) {
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var output, diagnostics bytes.Buffer
-			if status := run(args, describePanicReader{}, &output, &diagnostics); status == 0 {
-				t.Fatal("--describe combination unexpectedly succeeded")
+			if status := run(args, describePanicReader{}, &output, &diagnostics); status != 2 {
+				t.Fatalf("--describe combination status = %d, want 2", status)
 			}
 			if output.Len() != 0 {
 				t.Fatalf("output = %q, want empty", output.String())

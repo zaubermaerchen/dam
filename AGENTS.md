@@ -24,6 +24,9 @@
 - `cmd/dam/cli_adapter.go`: `internal/cli` の validated plan を `internal/condition` の typed plan へ変換します。
 - `cmd/dam/release_gate.go`: root condition の成立を runtime の CLOSED → OPEN 遷移と公開 lifecycle event へ接続します。
 - `cmd/dam/events_test.go`: test-only adapter で `internal/events` の platform capability を runtime tests へ接続します。
+- `cmd/dam/prestart.go`: 起動前検証の誤りの終了コード（2）への対応づけと、標準エラー出力の状態に依存しない診断の書き込み（上限つき待ち）を担当します。
+- `cmd/dam/prestart_test.go` / `cmd/dam/prestart_unix_test.go`: 標準エラー出力が閉じている・満杯・書き込みがブロックする場合でも起動前検証の誤りが 2 で終了する契約を固定します。
+- `cmd/dam/events_unsupported_test.go` / `internal/events/events_fd_unsupported*.go`: OpenBSD・AIX などの `--events-fd` 未対応ターゲット（起動前検証の誤り）を担当・固定します。
 - `cmd/dam/describe.go`: `--describe` の compact JSON schema、CLI/stream/state metadata、build-specific signal capability を担当します。
 - `internal/cli/`: argv、condition syntax、AND/OR groups、buffer/events-fd validation を担当します。
 - `internal/events/`: JSONL lifecycle event serialization、warn-once、descriptor duplication、OS別 transport を担当します。

@@ -37,8 +37,8 @@ func TestEventsFDDoesNotOverrideHelpOrDescribePriority(t *testing.T) {
 
 	output.Reset()
 	diagnostics.Reset()
-	if status := run([]string{"--events-fd=9", "--describe"}, describePanicReader{}, &output, &diagnostics); status == 0 {
-		t.Fatal("--describe combination unexpectedly succeeded")
+	if status := run([]string{"--events-fd=9", "--describe"}, describePanicReader{}, &output, &diagnostics); status != 2 {
+		t.Fatalf("--describe combination status = %d, want 2", status)
 	}
 	if output.Len() != 0 {
 		t.Fatalf("describe combination output = %q, want empty", output.String())
@@ -130,6 +130,9 @@ func TestRunFileAndGroupEmitsOneOpenTransition(t *testing.T) {
 }
 
 func TestRunEventsSuppressEmptyInput(t *testing.T) {
+	if !eventFDSupported() {
+		t.Skip("--events-fd is not supported on this platform")
+	}
 	eventsFile := openEventFile(t)
 	defer eventsFile.Close()
 
@@ -182,6 +185,9 @@ func TestRunStartupReleaseReportsBothEventsBeforeInput(t *testing.T) {
 }
 
 func TestRunRejectsBrokenEventFDBeforeInput(t *testing.T) {
+	if !eventFDSupported() {
+		t.Skip("--events-fd is not supported on this platform")
+	}
 	var output, diagnostics bytes.Buffer
 	if status := run([]string{"--events-fd=999999", "duration:0s"}, describePanicReader{}, &output, &diagnostics); status != 2 {
 		t.Fatalf("run status = %d, want 2; diagnostics = %q", status, diagnostics.String())

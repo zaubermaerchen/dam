@@ -4,6 +4,7 @@ package condition
 // It deliberately has no knowledge of argv, stream I/O, or public events.
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -19,6 +20,12 @@ type Options struct {
 	FileProbe        func(string) (bool, error)
 	FilePollInterval time.Duration
 }
+
+// ErrSignalUnsupported is returned by Start when a signal condition is
+// configured on a target that cannot monitor signals. It is detected before any
+// input is read and leaves nothing behind, so callers treat it as a pre-start
+// validation error (SPEC §2, §9).
+var ErrSignalUnsupported = errors.New("signal release is not supported on this platform")
 
 // SignalSupported reports whether this build can monitor the configured Unix
 // user signals.

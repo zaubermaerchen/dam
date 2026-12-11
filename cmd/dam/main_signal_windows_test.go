@@ -20,8 +20,8 @@ func TestRunRejectsSignalReleaseOnWindows(t *testing.T) {
 		t.Run(value, func(t *testing.T) {
 			var output, diagnostics bytes.Buffer
 			input := &trackingReader{}
-			if status := run([]string{value}, input, &output, &diagnostics); status == 0 {
-				t.Fatal("signal release unexpectedly succeeded on Windows")
+			if status := run([]string{value}, input, &output, &diagnostics); status != 2 {
+				t.Fatalf("signal status = %d, want 2", status)
 			}
 			if input.reads != 0 {
 				t.Fatalf("unsupported signal read stdin %d times", input.reads)

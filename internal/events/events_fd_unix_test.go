@@ -139,7 +139,6 @@ func TestUnixEventFDSetsCloseOnExecOnCallerAndDuplicate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read status flags: %v", err)
 	}
-	t.Cleanup(func() { _ = syscall.SetNonblock(callerFD, statusBefore&syscall.O_NONBLOCK != 0) })
 
 	writer, err := openEventFD(callerFD)
 	if err != nil {

@@ -92,6 +92,8 @@ var version = "dev"
 var errReleaseFailureChannelClosed = errors.New("internal error: release failure channel closed")
 
 func main() {
+	// Before anything is written to stdout or stderr (SPEC §10.1 step 1).
+	subscribeSIGPIPE()
 	// Keep configured signals registered until os.Exit so they remain consumed
 	// during normal CLI shutdown. The run wrapper cleans up long-lived unit tests.
 	var waitWarning func()
@@ -154,8 +156,7 @@ func executeWithClock(args []string, input io.Reader, output, diagnostics io.Wri
 func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnostics io.Writer, ready func(), clock runtimeClock, exitWait *func()) (int, func()) {
 	if slices.Contains(args, "-h") || slices.Contains(args, "--help") {
 		if err := writeAll(output, []byte(helpText)); err != nil {
-			writeDiagnostic(diagnostics, err)
-			return 1, nil
+			return writeFailureStatus(diagnostics, err), nil
 		}
 		return 0, nil
 	}
@@ -166,16 +167,14 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 			return 1, nil
 		}
 		if err := printDescription(output); err != nil {
-			writeDiagnostic(diagnostics, err)
-			return 1, nil
+			return writeFailureStatus(diagnostics, err), nil
 		}
 		return 0, nil
 	}
 
 	if len(args) == 1 && args[0] == "--version" {
 		if err := writeAll(output, []byte(fmt.Sprintf("dam %s\n", version))); err != nil {
-			writeDiagnostic(diagnostics, err)
-			return 1, nil
+			return writeFailureStatus(diagnostics, err), nil
 		}
 		return 0, nil
 	}
@@ -232,10 +231,10 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 		ready()
 	}
 
-	if err := forwardWithReleaseAndBuffer(input, output, gate.selected(), engine.Failures(), gate.commitOpen, gate.completeEmpty, config.bufferSize, engine.StartDurations); err != nil {
-		writeDiagnostic(diagnostics, err)
+	if err := forwardWithReleaseAndBuffer(inputErrorTagger{r: input}, output, gate.selected(), engine.Failures(), gate.commitOpen, gate.completeEmpty, config.bufferSize, engine.StartDurations); err != nil {
+		status := writeFailureStatus(diagnostics, err)
 		cleanup()
-		return 1, cleanup
+		return status, cleanup
 	}
 	return 0, cleanup
 }
@@ -676,6 +675,41 @@ func writeAll(output io.Writer, data []byte) error {
 		}
 	}
 	return nil
+}
+
+// writeFailureStatus maps a failure to an exit status. A write failing with
+// EPIPE (where supported, see isDownstreamDisconnect) means the downstream reader went away, which is a normal way for a
+// filter to end (SPEC §10.2, D-3; interface spec C5): it exits 0 without a
+// diagnostic. Any other failure is reported and exits 1.
+func writeFailureStatus(diagnostics io.Writer, err error) int {
+	var inputErr *inputError
+	if isDownstreamDisconnect(err) && !errors.As(err, &inputErr) {
+		return 0
+	}
+	writeDiagnostic(diagnostics, err)
+	return 1
+}
+
+// inputError marks a failure that came from reading stdin. An EPIPE on the
+// input side is not a downstream disconnect and must stay an error (SPEC §4.1,
+// §9), so it is distinguished from output write failures by type.
+type inputError struct{ err error }
+
+func (e *inputError) Error() string { return e.err.Error() }
+func (e *inputError) Unwrap() error { return e.err }
+
+// inputErrorTagger wraps non-EOF read errors of the input in *inputError. It
+// only forwards Read, so io.Copy on the input falls back to a plain read loop
+// (the output side keeps its ReaderFrom fast path); EOF stays unwrapped so
+// end-of-input detection is unchanged.
+type inputErrorTagger struct{ r io.Reader }
+
+func (t inputErrorTagger) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && err != io.EOF {
+		err = &inputError{err: err}
+	}
+	return n, err
 }
 
 func writeDiagnostic(diagnostics io.Writer, err error) {

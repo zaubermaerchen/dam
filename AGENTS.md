@@ -34,6 +34,8 @@
 - `internal/condition/*_test.go`: AND/OR、equivalence、timing、file probe/polling、signal lifecycle、monitor 停止を固定します。
 - `cmd/dam/main_signal_unix_test.go`: プロセス分離した実 SIGUSR1 / SIGUSR2 配線と、解放後 signal の無害化を固定します。
 - `cmd/dam/main_signal_windows_test.go`: Windows で file-only を許可し、signal を含む設定を拒否する契約を固定します。
+- `cmd/dam/sigpipe_unix.go` / `cmd/dam/sigpipe_other.go`: OS ごとの SIGPIPE の購読と、下流切断（stdout の EPIPE）の判定を担当します。
+- `cmd/dam/main_sigpipe_unix_test.go`: プロセス分離した、下流切断と stderr 閉鎖時の終了契約を固定します。
 - `.github/workflows/ci.yml`: Ubuntu、macOS、Windows で test/vet を実行し、Ubuntu で race test を実行します。
 - `.github/workflows/release.yml`: Linux、macOS、Windows の amd64/arm64 と Linux armv6 向け成果物を作成します。
 

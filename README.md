@@ -246,6 +246,17 @@ its informational output to stdout without reading stdin. Forms such as
 errors.
 Argument errors do not print the full help text automatically.
 
+## Migrating to v0.6.0
+
+v0.6.0 aligns `dam` with the
+[pipeline tools interface specification](https://github.com/zaubermaerchen/docs/blob/main/pipeline-tools/interface-spec.md).
+Its full list of changes is in [docs/SPEC.md](docs/SPEC.md) §11.
+
+- On Unix-like systems, when the reader of stdout goes away, `dam` now exits
+  with status 0. Earlier versions were terminated by `SIGPIPE` (status 141 in a
+  shell). Scripts that checked for 141 should check for 0 instead. Other
+  platforms keep exiting with status 1 and a diagnostic.
+
 ## Migrating from v0.3.x
 
 Release note: v0.4.0 is a breaking release for the command-line grammar. Bare
@@ -332,6 +343,9 @@ monitoring contract.
 - stdout contains stream data during normal operation. Help and version
   information are written to stdout; other usage messages and I/O errors are
   written to stderr and cause a non-zero exit status.
+- On Unix-like systems, if the reader of stdout goes away (a write fails with
+  `EPIPE`), `dam` stops and exits with status 0 without a diagnostic. It is not
+  terminated by `SIGPIPE`, and a closed stderr does not terminate it either.
 
 ## Current scope
 

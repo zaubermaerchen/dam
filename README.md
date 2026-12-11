@@ -236,19 +236,27 @@ service), or `$XDG_RUNTIME_DIR` (for a user), not a shared one such as `/tmp`.
 The example uses a fresh directory per run, so a file left by an earlier run
 can neither be mistaken for this run's file nor hide a startup failure.
 `mktemp -d` creates a directory that only the current user can write to, and
-the example stops if it fails. It waits for `dam` itself: until the PID file
-exists or `dam` has exited (for example with status 2), whatever the rest of
-the pipeline does, and sends the signal only in the first case:
+the example stops if it fails. `dam` runs as its own background job, connected
+to `producer` and `consumer` through FIFOs in that directory, so the script can
+wait for `dam` itself: until the PID file exists or `dam` has exited (for
+example with status 2). It sends the signal only in the first case, stops
+`producer` if `dam` failed, and exits with `dam`'s status:
 
 ```sh
 dir=$(mktemp -d) || exit 1
-(producer | { dam --pidfile "$dir/dam.pid" signal:USR1; echo "$?" >"$dir/status"; } | consumer) &
-job=$!
+mkfifo "$dir/in" "$dir/out" || exit 1
+producer >"$dir/in" & producer_job=$!
+consumer <"$dir/out" &
+{ dam --pidfile "$dir/dam.pid" signal:USR1 <"$dir/in" >"$dir/out"; echo "$?" >"$dir/status"; } &
+dam_job=$!
 until [ -e "$dir/dam.pid" ] || [ -e "$dir/status" ]; do sleep 0.1; done
 pid=$(cat "$dir/dam.pid" 2>/dev/null) && kill -USR1 "$pid"
-wait "$job"
-echo "dam exited with status $(cat "$dir/status")"
+wait "$dam_job"
+status=$(cat "$dir/status")
+[ "$status" -eq 0 ] || kill "$producer_job" 2>/dev/null
+wait
 rm -rf "$dir"
+exit "$status"
 ```
 
 Operational notes:

@@ -85,7 +85,7 @@ go build -o dam ./cmd/dam
 ## Usage
 
 ```text
-dam CONDITION [--or CONDITION]... [--buffer-size SIZE]
+dam CONDITION [--or CONDITION]... [--buffer-size SIZE] [--events-fd N] [--pidfile PATH]
 dam -h
 dam --help
 dam --version
@@ -214,6 +214,62 @@ stdout. Development builds use `dev`; release builds replace the version at
 link time. The release workflow verifies the injected version with the Linux
 amd64 artifact before publishing release archives.
 
+## `--pidfile`
+
+`--pidfile PATH` and `--pidfile=PATH` write the process ID of `dam` to `PATH`
+so that a supervisor or script can send `dam` its release signals
+(`signal:USR1`, `signal:USR2`) and stop it. The file is created with
+[lapid](https://github.com/zaubermaerchen/lapid), which links a fully written
+file into place and never overwrites an existing one, and is removed when `dam`
+exits. `PATH` is resolved to an absolute path at startup, so a later change of
+the working directory cannot move it. The option may be given once, and an
+empty `PATH` is an error. It is available on Unix-like systems only; elsewhere
+`--pidfile` is a startup validation error (exit status 2).
+
+Precondition: the directory that holds the PID file must be writable only by the
+user that runs `dam` and by root. `dam` removes the file only if it is still the
+one it created, but that check and the removal are not atomic, so another user
+who can write to the directory could replace the file in between. Use a private
+directory such as one created by systemd's `RuntimeDirectory=`, `/run` (for a
+service), or `$XDG_RUNTIME_DIR` (for a user), not a shared one such as `/tmp`.
+
+```bash
+producer | dam --pidfile "$XDG_RUNTIME_DIR/dam.pid" signal:USR1 | consumer &
+until [ -e "$XDG_RUNTIME_DIR/dam.pid" ]; do sleep 0.1; done
+kill -USR1 "$(cat "$XDG_RUNTIME_DIR/dam.pid")"
+wait
+```
+
+Operational notes:
+
+- The PID file appears only after `dam` has started monitoring its release
+  signals and probed its `file:` conditions, and before it reads standard
+  input. Its existence therefore means `dam` is ready: send `signal:USR1` or
+  `signal:USR2` only after the file exists, because an earlier signal is not
+  received by `dam`.
+- If a file already exists at `PATH`, or the file cannot be created, `dam`
+  exits with status 2 and writes nothing to stdout, and it does not read stdin.
+  An existing file is never overwritten. A file left behind by a `dam` that was
+  killed with `SIGKILL` (or that crashed or lost power) is not cleaned up and
+  must be removed before the next start.
+- Do not trust the PID in a leftover file: the process ID may have been reused
+  by an unrelated process. `dam` does not lock the file, check whether the
+  recorded process is alive, or read it.
+- The parent directory is not created; create it first. `dam` does not call
+  `fsync`.
+- The file is removed on normal end of input, when the reader of stdout goes
+  away, and after a runtime error, before `dam` exits. If removal fails (for
+  example because someone replaced or removed the file), `dam` writes a warning
+  to stderr and keeps its exit status.
+- With `--pidfile`, `dam` also catches `SIGTERM`, `SIGINT`, and `SIGHUP`. It
+  removes the PID file without waiting for any stdin or stdout I/O, then
+  re-raises the same signal, so a parent sees termination by that signal.
+  Data that is held or still being written is discarded, and a warning written
+  during this exit may be lost. A signal that was ignored when `dam` started
+  (for example `SIGHUP` under `nohup`) stays ignored. Without `--pidfile`, `dam`
+  catches none of these signals and the Go default applies, as before.
+- `--pidfile` has no effect with `--help`, `--version`, or `--describe`.
+
 ## Machine-readable description
 
 `--describe` is valid only as the sole argument and prints one compact JSON
@@ -223,7 +279,7 @@ condition monitoring, probe files, or allocate the pre-release buffer. An
 exact `-h` or `--help` still takes priority when combined with `--describe`;
 other combinations are argument errors. The schema version starts at `1`, and
 the top-level fields are `schema_version`, `name`, `version`, `cli_schema`,
-`stream_semantics`, `state_machine`, and `side_effects`. The description
+`stream_semantics`, `state_machine`, `side_effects`, and `capabilities`. The description
 includes `condition_forms`, the exact ` && ` AND groups, both `--or CONDITION`
 forms, and the bounded-buffer size grammar including its placement and last
 value wins behavior. Duration metadata identifies the
@@ -236,7 +292,14 @@ with held data, the state metadata describes release committing `open` before
 the first stdout write, then the held bytes draining and
 the automatic `buffered-eof-complete` or `buffered-error-complete` finishing
 the already-observed terminal result without an additional EOF, error, or
-external event. `--describe` does not claim an event-FD interface.
+external event.
+
+`cli_schema.options` lists `--events-fd` and `--pidfile` with their syntax on
+every platform. `capabilities` lists only the optional features that work on the
+platform the binary runs on: `{"pidfile":true,"events_fd":{"profile":"best-effort"}}`
+on Unix-like systems, `{"events_fd":{"profile":"best-effort"}}` on Windows,
+`{"pidfile":true}` on OpenBSD and AIX, and `{}` elsewhere. Earlier versions
+did not describe the event-FD interface.
 
 ```bash
 dam --describe | jq .
@@ -274,6 +337,15 @@ Its full list of changes is in [docs/SPEC.md](docs/SPEC.md) §11.
   failed to validate the descriptor).
 - `dam` now also sets `FD_CLOEXEC` on the `--events-fd` descriptor you pass, not
   only on its internal duplicate.
+- New option `--pidfile PATH` (Unix-like systems only); see
+  [`--pidfile`](#--pidfile) for the directory precondition and the
+  termination-signal behavior. Only when `--pidfile` is given, `SIGTERM`,
+  `SIGINT`, and `SIGHUP` are caught: `dam` removes the PID file and then ends
+  by the same signal. Without it nothing changes.
+- `--describe` has a new top-level `capabilities` field, and `cli_schema`
+  now lists the `--events-fd` and `--pidfile` options (on every platform,
+  whether or not they work there). Consumers that validate the exact set of
+  top-level fields or options must accept these additions.
 
 ## Migrating from v0.3.x
 
@@ -361,7 +433,8 @@ monitoring contract.
 - stdout contains stream data during normal operation. Help and version
   information are written to stdout; other usage messages and I/O errors are
   written to stderr. Startup validation errors (arguments, `--events-fd`,
-  unsupported signal conditions) exit with status 2; failures while running,
+  `--pidfile` misuse or an existing or uncreatable PID file, unsupported signal
+  conditions) exit with status 2; failures while running,
   such as read and write errors, exit with status 1.
 - On Unix-like systems, if the reader of stdout goes away (a write fails with
   `EPIPE`), `dam` stops and exits with status 0 without a diagnostic. It is not

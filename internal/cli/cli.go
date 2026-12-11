@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,9 @@ type Plan struct {
 	Groups     []Group
 	BufferSize int
 	EventsFD   *int
+	// Pidfile is the absolute PID file path; empty means --pidfile was not
+	// given (an explicitly empty value is rejected by the parser).
+	Pidfile string
 }
 
 // Group is one AND alternative in a command-line release plan.
@@ -46,6 +50,7 @@ func ParseAt(args []string, location *time.Location) (Plan, error) {
 	plan := Plan{BufferSize: defaultBufferSize}
 	hasCondition := false
 	pendingOR := false
+	pidfileSet := false
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
 		switch {
@@ -87,6 +92,28 @@ func ParseAt(args []string, location *time.Location) (Plan, error) {
 				return Plan{}, err
 			}
 			plan.EventsFD = &eventsFD
+		case arg == "--pidfile":
+			if pidfileSet {
+				return Plan{}, fmt.Errorf("--pidfile may only be specified once")
+			}
+			index++
+			if index == len(args) {
+				return Plan{}, fmt.Errorf("missing value for --pidfile")
+			}
+			pidfile, err := parsePidfile(args[index])
+			if err != nil {
+				return Plan{}, err
+			}
+			plan.Pidfile, pidfileSet = pidfile, true
+		case strings.HasPrefix(arg, "--pidfile="):
+			if pidfileSet {
+				return Plan{}, fmt.Errorf("--pidfile may only be specified once")
+			}
+			pidfile, err := parsePidfile(strings.TrimPrefix(arg, "--pidfile="))
+			if err != nil {
+				return Plan{}, err
+			}
+			plan.Pidfile, pidfileSet = pidfile, true
 		case arg == "--or":
 			if !hasCondition {
 				return Plan{}, fmt.Errorf("--or requires a preceding condition")
@@ -395,6 +422,20 @@ func parseBufferSize(value string) (int, error) {
 		return 0, fmt.Errorf("invalid buffer size %q", value)
 	}
 	return int(bytes * multiplier), nil
+}
+
+// parsePidfile resolves the PID file path to an absolute one now, so a later
+// change of the working directory cannot move the file (SPEC §7; shared spec
+// O1). It does not touch the file system.
+func parsePidfile(value string) (string, error) {
+	if value == "" {
+		return "", fmt.Errorf("--pidfile requires a non-empty path")
+	}
+	abs, err := filepath.Abs(value)
+	if err != nil {
+		return "", fmt.Errorf("invalid --pidfile path %q: %w", value, err)
+	}
+	return abs, nil
 }
 
 // maxEventsFD is the C int maximum (shared spec O2.1; SPEC §6.2). Larger

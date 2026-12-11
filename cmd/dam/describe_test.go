@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func TestRunDescribeWritesCompactJSONWithoutStartingRuntime(t *testing.T) {
 		t.Fatalf("--describe output has trailing data: %v; output = %q", err, output.String())
 	}
 
-	wantFields := []string{"schema_version", "name", "version", "cli_schema", "stream_semantics", "state_machine", "side_effects"}
+	wantFields := []string{"schema_version", "name", "version", "cli_schema", "stream_semantics", "state_machine", "side_effects", "capabilities"}
 	if len(document) != len(wantFields) {
 		t.Fatalf("top-level field count = %d, want %d: %#v", len(document), len(wantFields), document)
 	}
@@ -141,8 +142,8 @@ func TestDescriptionMetadataMatchesDamContract(t *testing.T) {
 	if description.SchemaVersion != 1 || description.Name != "dam" || description.Version != version {
 		t.Fatalf("description identity = %#v, want schema 1/dam/%q", description, version)
 	}
-	if len(description.CLISchema.Options) != 5 {
-		t.Fatalf("option count = %d, want 5", len(description.CLISchema.Options))
+	if len(description.CLISchema.Options) != 7 {
+		t.Fatalf("option count = %d, want 7", len(description.CLISchema.Options))
 	}
 	wantTypes := map[string]string{
 		"--describe":    "boolean",
@@ -150,6 +151,8 @@ func TestDescriptionMetadataMatchesDamContract(t *testing.T) {
 		"--version":     "boolean",
 		"--or":          "condition",
 		"--buffer-size": "size",
+		"--events-fd":   "integer",
+		"--pidfile":     "path",
 	}
 	seen := make(map[string]bool, len(description.CLISchema.Options))
 	for _, option := range description.CLISchema.Options {
@@ -167,7 +170,7 @@ func TestDescriptionMetadataMatchesDamContract(t *testing.T) {
 			if !option.Repeatable {
 				t.Errorf("option %s repeatable = false, want true", option.Name)
 			}
-		case "--describe", "--version":
+		case "--describe", "--version", "--events-fd", "--pidfile":
 			if option.Repeatable {
 				t.Errorf("option %s repeatable = true, want false", option.Name)
 			}
@@ -491,4 +494,86 @@ type describePanicReader struct{}
 
 func (describePanicReader) Read([]byte) (int, error) {
 	panic("--describe must not read stdin")
+}
+
+func TestDescriptionListsEventsFDAndPidfileRegardlessOfPlatform(t *testing.T) {
+	// SPEC §8, D-2: cli_schema describes the syntax everywhere; only
+	// capabilities depends on the platform.
+	options := rawDescriptionOptions(t, marshalDescriptionDocument(t))
+	for name, wantForms := range map[string][]string{
+		"--events-fd": {"--events-fd N", "--events-fd=N"},
+		"--pidfile":   {"--pidfile PATH", "--pidfile=PATH"},
+	} {
+		option := options[name]
+		if option == nil {
+			t.Fatalf("description is missing %s", name)
+		}
+		if got := rawDescriptionStrings(t, option, "forms"); !equalDescriptionStrings(got, wantForms) {
+			t.Errorf("%s forms = %#v, want %#v", name, got, wantForms)
+		}
+		if got := rawDescriptionString(t, option, "value_grammar"); got == "" {
+			t.Errorf("%s has no value_grammar", name)
+		}
+		if got := rawDescriptionString(t, option, "repeat_semantics"); !strings.Contains(got, "once") {
+			t.Errorf("%s repeat_semantics = %q, want a single-use statement", name, got)
+		}
+	}
+}
+
+func TestDescriptionCapabilitiesMatchPlatform(t *testing.T) {
+	// The expectations are written out per GOOS (SPEC §8) instead of derived
+	// from pidfileSupported and events.Supported, which the implementation
+	// uses.
+	var want string
+	switch runtime.GOOS {
+	// android and ios satisfy the linux and darwin build tags.
+	case "android", "darwin", "dragonfly", "freebsd", "illumos", "ios", "linux", "netbsd", "solaris":
+		want = `{"pidfile":true,"events_fd":{"profile":"best-effort"}}`
+	case "windows":
+		want = `{"events_fd":{"profile":"best-effort"}}`
+	case "aix", "openbsd":
+		want = `{"pidfile":true}`
+	default:
+		want = `{}`
+	}
+	document := marshalDescriptionDocument(t)
+	got, ok := document["capabilities"]
+	if !ok {
+		t.Fatal("description is missing capabilities")
+	}
+	if string(got) != want {
+		t.Fatalf("capabilities on %s = %s, want %s", runtime.GOOS, got, want)
+	}
+}
+
+func TestDescriptionCapabilitiesFollowFeatureSupport(t *testing.T) {
+	for _, tc := range []struct {
+		pidfile, eventsFD bool
+		want              string
+	}{
+		{true, true, `{"pidfile":true,"events_fd":{"profile":"best-effort"}}`},
+		{false, true, `{"events_fd":{"profile":"best-effort"}}`},
+		{true, false, `{"pidfile":true}`},
+		{false, false, `{}`},
+	} {
+		raw, err := json.Marshal(newCapabilities(tc.pidfile, tc.eventsFD))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != tc.want {
+			t.Errorf("newCapabilities(%v, %v) = %s, want %s", tc.pidfile, tc.eventsFD, raw, tc.want)
+		}
+	}
+}
+
+func TestDescriptionCapabilitiesComeLast(t *testing.T) {
+	// Existing field order is kept; capabilities is appended.
+	var output bytes.Buffer
+	if err := printDescription(&output); err != nil {
+		t.Fatal(err)
+	}
+	text := output.String()
+	if i, j := strings.Index(text, `"side_effects"`), strings.Index(text, `"capabilities"`); i < 0 || j < i {
+		t.Fatalf("capabilities is not after side_effects: %q", text)
+	}
 }

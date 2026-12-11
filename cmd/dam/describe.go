@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/zaubermaerchen/dam/internal/condition"
+	"github.com/zaubermaerchen/dam/internal/events"
 )
 
 type description struct {
@@ -17,6 +18,29 @@ type description struct {
 	StreamSemantics streamDescription `json:"stream_semantics"`
 	StateMachine    stateDescription  `json:"state_machine"`
 	SideEffects     []sideEffect      `json:"side_effects"`
+	// Capabilities is appended after the v0.5.x fields so their order is
+	// unchanged (SPEC §8).
+	Capabilities capabilitiesDescription `json:"capabilities"`
+}
+
+// capabilitiesDescription lists only the part-2 features that work on the
+// running platform (shared spec C2, appendix A-3). The field order is the
+// order in SPEC §8.
+type capabilitiesDescription struct {
+	Pidfile  bool                `json:"pidfile,omitempty"`
+	EventsFD *eventsFDCapability `json:"events_fd,omitempty"`
+}
+
+type eventsFDCapability struct {
+	Profile string `json:"profile"`
+}
+
+func newCapabilities(pidfile, eventsFD bool) capabilitiesDescription {
+	capabilities := capabilitiesDescription{Pidfile: pidfile}
+	if eventsFD {
+		capabilities.EventsFD = &eventsFDCapability{Profile: "best-effort"}
+	}
+	return capabilities
 }
 
 type cliDescription struct {
@@ -129,7 +153,7 @@ func newDescription() description {
 				{
 					Name:       "--describe",
 					Type:       "boolean",
-					Conflicts:  []string{"--version", "--or", "--buffer-size", "CONDITION"},
+					Conflicts:  []string{"--version", "--or", "--buffer-size", "--events-fd", "--pidfile", "CONDITION"},
 					Standalone: true,
 				},
 				{
@@ -142,7 +166,7 @@ func newDescription() description {
 				{
 					Name:       "--version",
 					Type:       "boolean",
-					Conflicts:  []string{"--describe", "--or", "--buffer-size", "CONDITION"},
+					Conflicts:  []string{"--describe", "--or", "--buffer-size", "--events-fd", "--pidfile", "CONDITION"},
 					Standalone: true,
 				},
 				{
@@ -160,6 +184,24 @@ func newDescription() description {
 					ValueGrammar:    "positive decimal integer bytes with optional binary K/k, M/m, or G/g suffix (base 1024); zero, signs, decimals, and other suffixes are invalid",
 					Placement:       "before, between, or after CONDITION and --or CONDITION",
 					RepeatSemantics: "last value wins",
+				},
+				{
+					Name:            "--events-fd",
+					Type:            "integer",
+					Conflicts:       []string{"--describe", "--version"},
+					Forms:           []string{"--events-fd N", "--events-fd=N"},
+					ValueGrammar:    "decimal file descriptor number from 3 to 2147483647 of an already nonblocking pipe, FIFO, or socket (Windows: NOWAIT pipe); JSONL lifecycle events are written there best-effort",
+					Placement:       "before, between, or after CONDITION and --or CONDITION",
+					RepeatSemantics: "may be specified once; a duplicate is a startup error",
+				},
+				{
+					Name:            "--pidfile",
+					Type:            "path",
+					Conflicts:       []string{"--describe", "--version"},
+					Forms:           []string{"--pidfile PATH", "--pidfile=PATH"},
+					ValueGrammar:    "non-empty file path, resolved to an absolute path at startup; the file must not exist yet and its directory must be writable only by the current user and root",
+					Placement:       "before, between, or after CONDITION and --or CONDITION",
+					RepeatSemantics: "may be specified once; a duplicate is a startup error",
 				},
 			},
 			ConditionForms: []conditionFormDescription{
@@ -242,7 +284,8 @@ func newDescription() description {
 			},
 			TerminalSemantics: "release-condition commits open before the first stdout write; buffered EOF/error observed while closed completes through automatic buffered-eof-complete or buffered-error-complete after those held bytes drain, and those completion events require no additional EOF, error, or external event; eof/error describe terminal results first observed after open.",
 		},
-		SideEffects: []sideEffect{},
+		SideEffects:  []sideEffect{},
+		Capabilities: newCapabilities(pidfileSupported, events.Supported()),
 	}
 }
 

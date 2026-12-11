@@ -9,6 +9,7 @@
 - 解放前のデータは有界バッファに保持し、満杯後は通常のパイプの背圧に任せます。ディスクへの退避や無制限のバッファを導入しません。
 - 一度開いたゲートは閉じません。繰り返すゲート遷移、signal と file 以外の外部解放イベント、設定可能な polling 間隔、最初から開いているモードは対象外です（`docs/SPEC.md` §1.1）。
 - 下流切断（主出力の EPIPE）は 0 で終了し、SIGPIPE で死にません（共通仕様 C5、G3）。`signal.Ignore(SIGPIPE)` は使いません。
+- `--pidfile` を指定した場合だけ、終了用シグナル（SIGTERM、SIGINT、SIGHUP）を捕捉し、PID ファイルを削除してから同じシグナルで終了し直します（`docs/SPEC.md` D-1）。未指定の場合は何も捕捉しません。
 - 起動前検証の誤りは 2 で終了し、標準入力を読まず、標準出力に何も書きません（共通仕様 C3）。
 - 依存は標準ライブラリと lapid だけにします。それ以外の外部モジュール（`golang.org/x/sys` を含む）を追加する場合は、事前にユーザーに確認します。
 
@@ -27,6 +28,7 @@
 - `cmd/dam/prestart.go`: 起動前検証の誤りの終了コード（2）への対応づけと、標準エラー出力の状態に依存しない診断の書き込み（上限つき待ち）を担当します。
 - `cmd/dam/prestart_test.go` / `cmd/dam/prestart_unix_test.go`: 標準エラー出力が閉じている・満杯・書き込みがブロックする場合でも起動前検証の誤りが 2 で終了する契約を固定します。
 - `cmd/dam/events_unsupported_test.go` / `internal/events/events_fd_unsupported*.go`: OpenBSD・AIX などの `--events-fd` 未対応ターゲット（起動前検証の誤り）を担当・固定します。
+- `cmd/dam/pidfile_unix.go` / `cmd/dam/pidfile_other.go`: `--pidfile` の PID ファイルの作成・削除（lapid）、終了用シグナル（SIGTERM、SIGINT、SIGHUP）の捕捉と re-raise、作成と終了の同期、`pidfileSupported` を担当します。`--pidfile` 未指定時は何も購読しません。
 - `cmd/dam/describe.go`: `--describe` の compact JSON schema、CLI/stream/state metadata、build-specific signal capability を担当します。
 - `internal/cli/`: argv、condition syntax、AND/OR groups、buffer/events-fd validation を担当します。
 - `internal/events/`: JSONL lifecycle event serialization、warn-once、descriptor duplication、OS別 transport を担当します。
@@ -35,6 +37,9 @@
 - `internal/cli/cli_test.go` / `internal/cli/cli_contract_test.go`: 条件構文、AND/OR、datetime/DST、buffer-size、events-fd の parser 契約を固定します。
 - `internal/events/*_test.go`: JSONL serialization、warn-once、Unix FD flag / Windows pipe mode restoration を固定します。
 - `internal/condition/*_test.go`: AND/OR、equivalence、timing、file probe/polling、signal lifecycle、monitor 停止を固定します。
+- `cmd/dam/pidfile_test.go` / `cmd/dam/pidfile_unix_test.go` / `cmd/dam/pidfile_unsupported_test.go`: `--pidfile` の起動前検証、起動順、すべての終了経路での削除、非対応 OS での拒否、README の記述を固定します。
+- `cmd/dam/pidfile_process_unix_test.go`: プロセス分離した、PID ファイルの出現を待ってから送る終了用シグナル、ブロックした標準出力、無視されていた SIGHUP、終了の契機の競合（注入点）を固定します。
+- `internal/cli/pidfile_test.go`: `--pidfile` の構文、重複、空の値、絶対パスへの解決を固定します。
 - `cmd/dam/main_signal_unix_test.go`: プロセス分離した実 SIGUSR1 / SIGUSR2 配線と、解放後 signal の無害化を固定します。
 - `cmd/dam/main_signal_windows_test.go`: Windows で file-only を許可し、signal を含む設定を拒否する契約を固定します。
 - `cmd/dam/sigpipe_unix.go` / `cmd/dam/sigpipe_other.go`: OS ごとの SIGPIPE の購読と、下流切断（stdout の EPIPE）の判定を担当します。

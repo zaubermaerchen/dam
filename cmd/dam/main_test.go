@@ -56,7 +56,7 @@ func (held *heldBuffer) reservedCapacity() int {
 }
 
 const expectedHelpText = `Usage:
-  dam CONDITION [--or CONDITION]... [--buffer-size SIZE]
+  dam CONDITION [--or CONDITION]... [--buffer-size SIZE] [--events-fd N] [--pidfile PATH]
   dam --help
   dam --version
   dam --describe
@@ -109,6 +109,16 @@ Options:
         Invalid descriptors fail at startup; later transport failures disable
         events and attempt one warning. Not supported on OpenBSD and AIX.
 
+  --pidfile PATH
+        Write the process ID to PATH once dam is ready for its release signals,
+        and remove it on exit. PATH must not exist yet; an existing file or a
+        creation failure exits with status 2. The parent directory is not
+        created and must be writable only by the current user (and root), such
+        as a systemd RuntimeDirectory, /run, or $XDG_RUNTIME_DIR.
+        With --pidfile, SIGTERM, SIGINT, and SIGHUP remove the file and then
+        end dam by that same signal; held and unwritten data is discarded.
+        Unix-like systems only. Also accepted as --pidfile=PATH.
+
 Notes:
         Equivalent duration values and resolved datetime values share one
         latched event. Time and file monitors stop after release or empty
@@ -126,7 +136,8 @@ Notes:
 Exit status:
   0  success; on Unix-like systems also when the reader of stdout goes away
   1  failure while running (read or write error)
-  2  startup validation error (stdin is not read, stdout is not written)
+  2  startup validation error, including a PID file that cannot be created
+     (stdin is not read, stdout is not written)
 `
 
 func TestDocumentationDescribesV040MigrationAndCurrentGrammar(t *testing.T) {

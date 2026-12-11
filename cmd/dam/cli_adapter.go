@@ -16,6 +16,7 @@ const preReleaseBufferSize = 64 * 1024
 type runConfig struct {
 	conditionGroups []conditionpkg.Group
 	eventsFD        *int
+	pidfile         string
 
 	bufferSize int
 }
@@ -35,6 +36,7 @@ func parseConfigAt(args []string, location *time.Location) (runConfig, error) {
 func runConfigFromPlan(plan cli.Plan) runConfig {
 	config := runConfig{
 		bufferSize: plan.BufferSize,
+		pidfile:    plan.Pidfile,
 	}
 	if plan.EventsFD != nil {
 		fd := *plan.EventsFD

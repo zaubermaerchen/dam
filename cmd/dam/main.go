@@ -20,7 +20,7 @@ import (
 const initialPreReleaseBufferSize = 4 * 1024
 
 const helpText = `Usage:
-  dam CONDITION [--or CONDITION]... [--buffer-size SIZE]
+  dam CONDITION [--or CONDITION]... [--buffer-size SIZE] [--events-fd N] [--pidfile PATH]
   dam --help
   dam --version
   dam --describe
@@ -73,6 +73,16 @@ Options:
         Invalid descriptors fail at startup; later transport failures disable
         events and attempt one warning. Not supported on OpenBSD and AIX.
 
+  --pidfile PATH
+        Write the process ID to PATH once dam is ready for its release signals,
+        and remove it on exit. PATH must not exist yet; an existing file or a
+        creation failure exits with status 2. The parent directory is not
+        created and must be writable only by the current user (and root), such
+        as a systemd RuntimeDirectory, /run, or $XDG_RUNTIME_DIR.
+        With --pidfile, SIGTERM, SIGINT, and SIGHUP remove the file and then
+        end dam by that same signal; held and unwritten data is discarded.
+        Unix-like systems only. Also accepted as --pidfile=PATH.
+
 Notes:
         Equivalent duration values and resolved datetime values share one
         latched event. Time and file monitors stop after release or empty
@@ -90,10 +100,13 @@ Notes:
 Exit status:
   0  success; on Unix-like systems also when the reader of stdout goes away
   1  failure while running (read or write error)
-  2  startup validation error (stdin is not read, stdout is not written)
+  2  startup validation error, including a PID file that cannot be created
+     (stdin is not read, stdout is not written)
 `
 
 var version = "dev"
+
+var errPidfileUnsupported = errors.New("--pidfile is not supported on this platform")
 
 var errReleaseFailureChannelClosed = errors.New("internal error: release failure channel closed")
 
@@ -111,6 +124,15 @@ func main() {
 	}
 	os.Exit(status)
 }
+
+// testFileProbe replaces the engine's file probe. It is a test-only injection
+// point (nil in production) that lets tests observe when probes run.
+var testFileProbe func(path string) (bool, error)
+
+// hookBeforeOutputWrite is a test-only injection point (nil in production). It
+// runs right before every write that forwards stream data to stdout, so a test
+// can learn that dam reached the write without relying on pipe capacity.
+var hookBeforeOutputWrite func()
 
 func execute(args []string, input io.Reader, output, diagnostics io.Writer) (int, func()) {
 	return executeWithClock(args, input, output, diagnostics, nil, defaultRuntimeClock())
@@ -162,7 +184,7 @@ func executeWithClock(args []string, input io.Reader, output, diagnostics io.Wri
 func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnostics io.Writer, ready func(), clock runtimeClock, exitWait *func()) (int, func()) {
 	if slices.Contains(args, "-h") || slices.Contains(args, "--help") {
 		if err := writeAll(output, []byte(helpText)); err != nil {
-			return writeFailureStatus(diagnostics, err), nil
+			return reportFailure(diagnostics, err), nil
 		}
 		return 0, nil
 	}
@@ -172,14 +194,14 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 			return failPreStart(diagnostics, fmt.Errorf("--describe must be specified alone")), nil
 		}
 		if err := printDescription(output); err != nil {
-			return writeFailureStatus(diagnostics, err), nil
+			return reportFailure(diagnostics, err), nil
 		}
 		return 0, nil
 	}
 
 	if len(args) == 1 && args[0] == "--version" {
 		if err := writeAll(output, []byte(fmt.Sprintf("dam %s\n", version))); err != nil {
-			return writeFailureStatus(diagnostics, err), nil
+			return reportFailure(diagnostics, err), nil
 		}
 		return 0, nil
 	}
@@ -188,6 +210,9 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 	config, err := parseConfigAt(args, clock.location)
 	if err != nil {
 		return failPreStart(diagnostics, err), nil
+	}
+	if config.pidfile != "" && !pidfileSupported {
+		return failPreStart(diagnostics, errPidfileUnsupported), nil
 	}
 	eventSink, err := events.New(config.eventsFD, diagnostics)
 	if err != nil {
@@ -199,28 +224,65 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 	}
 
 	engine, err := condition.New(config.conditionPlan(), condition.Options{
-		Now:      clock.now,
-		NewTimer: clock.newTimer,
+		Now:       clock.now,
+		NewTimer:  clock.newTimer,
+		FileProbe: testFileProbe,
 	})
 	if err != nil {
 		eventSink.Close()
 		return failPreStart(diagnostics, err), nil
 	}
+	// Termination signals are caught only with --pidfile and before the
+	// release signals are monitored, so a termination during startup still
+	// cleans up (SPEC §10.1 step 3, D-1).
+	pidfile := newPidfileRuntime(config.pidfile, diagnostics)
 	gate := newReleaseGate(engine, eventSink)
+	// The process path never unsubscribes the termination signals: after an
+	// exit cause was claimed, a later signal must still be handled by the
+	// watcher (and lose or win by the claim), not kill the process with the
+	// default action while diagnostics are still being written (SPEC §10.1
+	// step 6, §10.2). Only the cleanup handed back to in-process runs
+	// unsubscribes.
 	cleanup := func() {
 		gate.close()
 		eventSink.Close()
 	}
+	release := func() {
+		cleanup()
+		pidfile.stopWatching()
+	}
+	// Every exit that returns a status removes the PID file first, while the
+	// termination signals are still caught (SPEC §7, §10.2).
 	if err := engine.Start(); err != nil {
+		// Claim the exit like every other status-returning path: a termination
+		// that claimed it first decides the outcome.
+		pidfile.finishNormal(diagnostics)
 		cleanup()
 		// Only an unsupported signal condition is a validation error; Start
 		// has read nothing yet, but other failures are not the caller's
 		// mistake (SPEC §9).
 		if errors.Is(err, condition.ErrSignalUnsupported) {
-			return failPreStart(diagnostics, err), cleanup
+			return failPreStart(diagnostics, err), release
 		}
 		writeDiagnostic(diagnostics, err)
-		return exitFailure, cleanup
+		return exitFailure, release
+	}
+	// The PID file is created after the release signals are monitored and the
+	// initial file probes are done, and before anything is emitted or read
+	// (SPEC §10.1 step 6), so a creation failure leaves no side effect: no
+	// event, no stdout, no stdin read.
+	if created, err := pidfile.publish(); err != nil {
+		if !pidfile.claimCreateFailure() {
+			// A termination signal claimed the exit first and ends the process
+			// by that signal; the diagnostic is reported but may be lost.
+			writePreStartDiagnostic(diagnostics, err)
+			pidfile.wait()
+		}
+		cleanup()
+		pidfile.failureCleanedUp()
+		return failPreStart(diagnostics, err), release
+	} else if !created {
+		pidfile.wait()
 	}
 	// A condition can be selected during startup (notably duration:0s or an
 	// already-regular file). Commit that transition before the first stdin
@@ -229,22 +291,51 @@ func executeWithClockAndExitWait(args []string, input io.Reader, output, diagnos
 	select {
 	case <-gate.selected():
 		if err := gate.commitOpen(); err != nil {
-			writeDiagnostic(diagnostics, err)
+			pidfile.finishNormal(diagnostics)
 			cleanup()
-			return exitFailure, cleanup
+			writeDiagnostic(diagnostics, err)
+			return exitFailure, release
 		}
 	default:
+	}
+	// A termination that began meanwhile owns the exit: do not start reading.
+	if pidfile.ending() {
+		pidfile.wait()
 	}
 	if ready != nil {
 		ready()
 	}
 
-	if err := forwardWithReleaseAndBuffer(inputErrorTagger{r: input}, output, gate.selected(), engine.Failures(), gate.commitOpen, gate.completeEmpty, config.bufferSize, engine.StartDurations); err != nil {
-		status := writeFailureStatus(diagnostics, err)
-		cleanup()
-		return status, cleanup
+	streamOutput := output
+	if hookBeforeOutputWrite != nil {
+		streamOutput = hookedWriter{w: output, before: hookBeforeOutputWrite}
 	}
-	return 0, cleanup
+	if err := forwardWithReleaseAndBuffer(inputErrorTagger{r: input}, streamOutput, gate.selected(), engine.Failures(), gate.commitOpen, gate.completeEmpty, config.bufferSize, engine.StartDurations); err != nil {
+		// Claim the exit and remove the PID file before the diagnostic, which
+		// may stall on a full stderr (shared spec C6).
+		report := isFailureReported(err)
+		pidfile.finishNormal(diagnostics)
+		cleanup()
+		if !report {
+			return 0, release
+		}
+		writeDiagnostic(diagnostics, err)
+		return exitFailure, release
+	}
+	pidfile.finishNormal(diagnostics)
+	return 0, release
+}
+
+// hookedWriter runs before before every write. It is used only when the test
+// hook is set, so production keeps the plain writer and its ReaderFrom path.
+type hookedWriter struct {
+	w      io.Writer
+	before func()
+}
+
+func (h hookedWriter) Write(p []byte) (int, error) {
+	h.before()
+	return h.w.Write(p)
 }
 
 // startDuration must be nonnil; callers without duration monitoring pass a no-op.
@@ -685,13 +776,20 @@ func writeAll(output io.Writer, data []byte) error {
 	return nil
 }
 
-// writeFailureStatus maps a failure to an exit status. A write failing with
-// EPIPE (where supported, see isDownstreamDisconnect) means the downstream reader went away, which is a normal way for a
-// filter to end (SPEC §10.2, D-3; interface spec C5): it exits 0 without a
-// diagnostic. Any other failure is reported and exits 1.
-func writeFailureStatus(diagnostics io.Writer, err error) int {
+// isFailureReported reports whether a failure ends the run with status 1 and a
+// diagnostic. A write failing with EPIPE (where supported, see
+// isDownstreamDisconnect) means the downstream reader went away, which is a
+// normal way for a filter to end (SPEC §10.2, D-3; interface spec C5): it exits
+// 0 without a diagnostic.
+func isFailureReported(err error) bool {
 	var inputErr *inputError
-	if isDownstreamDisconnect(err) && !errors.As(err, &inputErr) {
+	return !(isDownstreamDisconnect(err) && !errors.As(err, &inputErr))
+}
+
+// reportFailure is for exits that have no PID file to remove: it maps the
+// failure to its exit status and writes the diagnostic.
+func reportFailure(diagnostics io.Writer, err error) int {
+	if !isFailureReported(err) {
 		return 0
 	}
 	writeDiagnostic(diagnostics, err)
@@ -720,6 +818,9 @@ func (t inputErrorTagger) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// writeDiagnostic reports a runtime failure. Like the pre-start diagnostics it
+// waits for the write for at most diagFlushTimeout, so a stalled stderr cannot
+// hold the process after the PID file was removed (shared spec C6).
 func writeDiagnostic(diagnostics io.Writer, err error) {
-	_, _ = fmt.Fprintln(diagnostics, err)
+	writePreStartDiagnostic(diagnostics, err)
 }

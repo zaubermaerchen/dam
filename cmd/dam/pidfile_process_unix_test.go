@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -221,14 +222,14 @@ func (b *pfBuffer) String() string {
 }
 
 type pfOpts struct {
-	args      []string
-	hook      string
-	gate      bool
-	report    bool
-	ready     bool
-	ignoreHUP bool
-	stdout    *os.File // replaces the stdout pipe
-	stderr    *os.File // replaces the stderr buffer
+	args         []string
+	hook         string
+	gate         bool
+	report       bool
+	ready        bool
+	ignoreSignal syscall.Signal
+	stdout       *os.File // replaces the stdout pipe
+	stderr       *os.File // replaces the stderr buffer
 }
 
 type pfProc struct {
@@ -277,9 +278,9 @@ func pfStart(t *testing.T, o pfOpts) *pfProc {
 		extra = append(extra, w)
 	}
 
-	if o.ignoreHUP {
+	if o.ignoreSignal != 0 {
 		// An ignored disposition is inherited across exec.
-		p.cmd = exec.Command("sh", "-c", `trap '' HUP; exec "$0" "$@"`, os.Args[0], "-test.run=^TestPidfileHelperProcess$")
+		p.cmd = exec.Command("sh", "-c", fmt.Sprintf(`trap '' %d; exec "$0" "$@"`, o.ignoreSignal), os.Args[0], "-test.run=^TestPidfileHelperProcess$")
 	} else {
 		p.cmd = exec.Command(os.Args[0], "-test.run=^TestPidfileHelperProcess$")
 	}
@@ -667,6 +668,13 @@ func TestPidfileProcessExistingFileExitsTwoWhateverStderrIs(t *testing.T) {
 	}
 }
 
+func pfSkipInheritedIgnoredSignal(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	if (sig == syscall.SIGHUP || sig == syscall.SIGINT) && signal.Ignored(sig) {
+		t.Skipf("%v was inherited as ignored; dam preserves the ignored disposition as required by C4.1", sig)
+	}
+}
+
 func TestPidfileProcessTerminationSignals(t *testing.T) {
 	for _, sig := range []struct {
 		sig  syscall.Signal
@@ -677,6 +685,7 @@ func TestPidfileProcessTerminationSignals(t *testing.T) {
 		{syscall.SIGHUP, "HUP"},
 	} {
 		t.Run(sig.name+"/stdout write blocked", func(t *testing.T) {
+			pfSkipInheritedIgnoredSignal(t, sig.sig)
 			// stdout is a full pipe nobody reads and the gate is open, so dam
 			// is about to write (and then stuck writing) the data it read. The
 			// termination must not wait for that I/O. The hook reports right
@@ -699,6 +708,7 @@ func TestPidfileProcessTerminationSignals(t *testing.T) {
 			}
 		})
 		t.Run(sig.name+"/gate closed with held data", func(t *testing.T) {
+			pfSkipInheritedIgnoredSignal(t, sig.sig)
 			path := pfPidfile(t)
 			p := pfStart(t, pfOpts{args: []string{"signal:USR1", "--pidfile", path}})
 			waitPidfile(t, p, path)
@@ -715,18 +725,27 @@ func TestPidfileProcessTerminationSignals(t *testing.T) {
 }
 
 func TestPidfileProcessIgnoredSIGHUPStaysIgnored(t *testing.T) {
+	pfTestIgnoredSignalStaysIgnored(t, syscall.SIGHUP)
+}
+
+func TestPidfileProcessIgnoredSIGINTStaysIgnored(t *testing.T) {
+	pfTestIgnoredSignalStaysIgnored(t, syscall.SIGINT)
+}
+
+func pfTestIgnoredSignalStaysIgnored(t *testing.T, sig syscall.Signal) {
+	t.Helper()
 	path := pfPidfile(t)
-	p := pfStart(t, pfOpts{args: []string{"signal:USR1", "--pidfile", path}, ignoreHUP: true})
+	p := pfStart(t, pfOpts{args: []string{"signal:USR1", "--pidfile", path}, ignoreSignal: sig})
 	waitPidfile(t, p, path)
 
-	// C4.1: a signal ignored at startup stays ignored, so SIGHUP must not end
+	// C4.1: a signal ignored at startup stays ignored, so it must not end
 	// the process; the later release and the echoed data prove it is alive.
-	p.kill(syscall.SIGHUP)
+	p.kill(sig)
 	p.writeStdin("alive")
 	p.kill(syscall.SIGUSR1)
 	p.waitStdout("alive")
 	if !p.running() {
-		t.Fatal("process exited after an ignored SIGHUP")
+		t.Fatalf("process exited after an ignored %v", sig)
 	}
 	p.kill(syscall.SIGTERM)
 	p.expectSignaled(syscall.SIGTERM)
@@ -741,6 +760,7 @@ func TestProcessWithoutPidfileDoesNotCatchTerminationSignals(t *testing.T) {
 	// is subscribed (TestTerminationSignalsAreSubscribedOnlyWithPidfile).
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
 		t.Run(sig.String(), func(t *testing.T) {
+			pfSkipInheritedIgnoredSignal(t, sig)
 			p := pfStart(t, pfOpts{args: []string{"signal:USR1"}, ready: true})
 			until := time.Now().Add(pfDeadline)
 			for !strings.Contains(p.stderr.String(), "DAM_READY") {

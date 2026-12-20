@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v agent-stop-hook >/dev/null || exit 0; agent-stop-hook '*.go' go.mod go.sum",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}

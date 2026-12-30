@@ -55,6 +55,26 @@ brew tap zaubermaerchen/tap
 brew install dam
 ```
 
+## Verified release archives
+
+Download a prebuilt archive from [GitHub Releases](https://github.com/zaubermaerchen/dam/releases).
+Releases through `v0.6.0` predate build provenance. For releases with provenance,
+use the GitHub CLI to verify the archive before extracting it. Replace `vX.Y.Z`
+with the release tag and choose the archive for your OS and architecture.
+
+```sh
+version=vX.Y.Z
+archive="dam_${version}_linux_amd64.tar.gz"
+gh release download "$version" --repo zaubermaerchen/dam --pattern "$archive"
+gh attestation verify "$archive" \
+  --repo zaubermaerchen/dam \
+  --source-ref "refs/tags/$version" \
+  --signer-workflow zaubermaerchen/dam/.github/workflows/release.yml
+```
+
+If you know the expected commit, add `--source-digest "$commit"` with `commit`
+set to the full commit SHA.
+
 ## Build
 
 Go 1.22 or later is required.
